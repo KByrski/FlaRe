@@ -1,0 +1,6 @@
+{
+    "camera_exposure_enabled": false,
+    "opaque_random_background": false,
+    "random_background": true,
+    "uv_geometry_gradient": true
+}

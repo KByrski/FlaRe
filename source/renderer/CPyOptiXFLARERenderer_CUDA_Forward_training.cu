@@ -11,13 +11,35 @@
 
 // *** *** *** *** ***
 
-// !!! !!! !!!
 __device__ int counter;
-// !!! !!! !!!
 
 // *** *** *** *** ***
 
 const int threads_per_block = 512;
+
+namespace {
+
+void CreateProfileEvents(cudaEvent_t (&events)[7]) {
+	for (cudaEvent_t &event : events) {
+		if (cudaEventCreate(&event) != cudaSuccess) throw 0;
+	}
+}
+
+void RecordProfileEvent(cudaEvent_t event, cudaStream_t stream) {
+	if (cudaEventRecord(event, stream) != cudaSuccess) throw 0;
+}
+
+double ElapsedProfileMs(cudaEvent_t start, cudaEvent_t end) {
+	float elapsed_ms = 0.0f;
+	if (cudaEventElapsedTime(&elapsed_ms, start, end) != cudaSuccess) throw 0;
+	return elapsed_ms;
+}
+
+void DestroyProfileEvents(cudaEvent_t (&events)[7]) {
+	for (cudaEvent_t event : events) cudaEventDestroy(event);
+}
+
+} // namespace
 
 // *** *** *** *** ***
 
@@ -29,17 +51,19 @@ constexpr int N_max_P_hit_object = 64;
 
 constexpr int number_of_frequencies_v_world = 4;
 
-constexpr int conditioning_variable_size = 96;
+constexpr int fixed_encoding_size = 32;
+// B first stores the 32 encoded inputs, then is reused for 64 first-layer
+// activations.  Its storage must therefore cover the wider of the two.
+constexpr int max_input_size = 64;
 
 // *** *** *** *** ***
 
-const unsigned prime2 = 2654435761U;
 
 // *** *** *** *** ***
 
 template <
 	int L_start, int L
-> static __device__ __forceinline__ void HashEncoding2D_CUDA_kernel(
+> static __device__ __forceinline__ void LUTEncoding2D_CUDA_kernel(
 	float2 x_frag,
 
 	int lane_id,
@@ -49,65 +73,6 @@ template <
 
 	half2 &b0_b1
 ) {
-	// HASH ENCODING
-	/*float2 x_times_res = make_float2(
-		x_frag.x * res_int,
-		x_frag.y * res_int
-	);
-
-	int2 x_min = make_int2(__float2int_ru(x_times_res.x), __float2int_ru(x_times_res.y)); // !!! !!! !!!
-	int2 x_max = make_int2(x_min.x - 1, x_min.y - 1); // !!! !!! !!!
-	float2 x_coords = make_float2(x_min.x - x_times_res.x, x_min.y - x_times_res.y); // !!! !!! !!!
-
-	// MapPositive
-	x_min = make_int2(
-		((x_min.x << 1)) ^ (x_min.x >> 31),
-		((x_min.y << 1)) ^ (x_min.y >> 31)
-	);
-	x_max = make_int2(
-		((x_max.x << 1)) ^ (x_max.x >> 31),
-		((x_max.y << 1)) ^ (x_max.y >> 31)
-	);
-
-	// *********************************************************************************************
-
-	unsigned x_min_times_prime = x_min.y * prime2;
-	unsigned x_max_times_prime = x_max.y * prime2;
-
-	// *********************************************************************************************
-
-	int ind00;
-	asm("lop3.b32 %0, %1, %2, %3, 40;"
-		: "=r"(ind00)
-		:  "r"(x_min.x), "r"(x_min_times_prime), "r"(mask)
-	);
-
-	int ind10;
-	asm("lop3.b32 %0, %1, %2, %3, 40;"
-		: "=r"(ind10)
-		:  "r"(x_max.x), "r"(x_min_times_prime), "r"(mask)
-	);
-
-	int ind01;
-	asm("lop3.b32 %0, %1, %2, %3, 40;"
-		: "=r"(ind01)
-		:  "r"(x_min.x), "r"(x_max_times_prime), "r"(mask)
-	);
-
-	int ind11;
-	asm("lop3.b32 %0, %1, %2, %3, 40;"
-		: "=r"(ind11)
-		:  "r"(x_max.x), "r"(x_max_times_prime), "r"(mask)
-	);
-
-	// *********************************************************************************************
-
-	int L_num = L_start + (lane_id & 3);
-
-	float2 f00 = ((float2 *)features)[(ind00 * L) + L_num];
-	float2 f10 = ((float2 *)features)[(ind10 * L) + L_num];
-	float2 f01 = ((float2 *)features)[(ind01 * L) + L_num];
-	float2 f11 = ((float2 *)features)[(ind11 * L) + L_num];*/
 
 
 
@@ -116,14 +81,14 @@ template <
 	// Computing offsets using the exclusive prefix sum of the resolutions
 	int tmp;
 	int layer_size = res_int * res_int;
-	int offset = layer_size; // !!! !!! !!!
+	int offset = layer_size;
 
 	tmp = __shfl_up_sync(-1, offset, 1, 4);
 	offset += (((lane_id & 3) >= 1) ? tmp : 0);
 	tmp = __shfl_up_sync(-1, offset, 2, 4);
 	offset += (((lane_id & 3) >= 2) ? tmp : 0);
 
-	offset -= layer_size; // !!! !!! !!!
+	offset -= layer_size;
 
 	// *********************************************************************************************
 
@@ -214,17 +179,12 @@ static __device__ __forceinline__ void GenerateInputTensor(
 	float2 P_hit_object,
 	float3 v_world,
 
-	half2 *conditioning_variable_ptr,
-	int Gauss_ind,
-
 	float *features_P_hit_object_ptr,
 
 	int k,
-	half2 (&B)[16]
+	half2 (&B)[max_input_size / 8]
 ) {
-	// !!! !!! !!!
 	int lane_id = threadIdx.x & 31;
-	// !!! !!! !!!
 
 	float b;
 	float res_float;
@@ -234,12 +194,12 @@ static __device__ __forceinline__ void GenerateInputTensor(
 	int srcLane;
 
 	// *********************************************************************************************
-	// * HASH ENCODING: P_hit_object                                                               *
+	// * LUT ENCODING: P_hit_object                                                               *
 	// *********************************************************************************************
 
 	b = 1.5874010519681994747517056392723;
 
-	//res_float = -N_min_P_hit_object; // !!! !!! !!! HASH ENCODING !!! !!! !!!
+	//res_float = -N_min_P_hit_object; // LUT ENCODING
 	res_float = N_min_P_hit_object; // LUT ENCODING
 	if ((lane_id & 1) == 1) res_float *= b;
 	b *= b;
@@ -260,7 +220,7 @@ static __device__ __forceinline__ void GenerateInputTensor(
 
 	res_int = __float2int_rn(res_float);
 
-	HashEncoding2D_CUDA_kernel<0 * 4, 4>(uv, lane_id, res_int, mask, features_P_hit_object_ptr, B[0]);
+	LUTEncoding2D_CUDA_kernel<0 * 4, 4>(uv, lane_id, res_int, mask, features_P_hit_object_ptr, B[0]);
 
 	// *********************************************************************************************
 	// * POSITIONAL ENCODING: v_world                                                              *
@@ -279,16 +239,6 @@ static __device__ __forceinline__ void GenerateInputTensor(
 	v_world_coord = __shfl_sync(-1, v_world.z, srcLane);
 	PositionalEncoding3D(v_world_coord, 0, lane_id, B[3]);
 
-	// *********************************************************************************************
-	// * CONDITIONING VARIABLE                                                                     *
-	// *********************************************************************************************
-
-	srcLane = (k << 3) + (lane_id >> 2);
-	int Gauss_ind_shuffle = __shfl_sync(-1, Gauss_ind, srcLane);
-
-	#pragma unroll
-	for (int i = 0; i < 12; ++i)
-		B[4 + i] = conditioning_variable_ptr[(Gauss_ind_shuffle * 48) + (i << 2) + (lane_id & 3)];
 }
 
 // *** *** *** *** ***
@@ -300,14 +250,14 @@ static __device__ __forceinline__ void Forward(
 	float *b2_shared,
 	int A3_shared,
 	float *b3_shared,
+	float *conditioning_projection,
+	int Gaussian_ind,
 
 	int k,
-	half2 (&B)[16],
+	half2 (&B)[max_input_size / 8],
 	float2 (&C)[8]
 ) {
-	// !!! !!! !!!
 	int lane_id = threadIdx.x & 31;
-	// !!! !!! !!!
 
 	int lane_mask_lo = lane_id & 15;
 	int lane_mask_hi = lane_id & 16;
@@ -324,8 +274,13 @@ static __device__ __forceinline__ void Forward(
 
 	#pragma unroll
 	for (int i = 0; i < 8; ++i) {
-		C[i].x = b1_shared[i << 3];
-		C[i].y = b1_shared[i << 3];
+		const int row = (i << 3) + (lane_id >> 2);
+		const int sample_x = (k << 3) + ((lane_id & 3) << 1);
+		const int sample_y = sample_x + 1;
+		const int ind_x = __shfl_sync(0xffffffffu, Gaussian_ind, sample_x);
+		const int ind_y = __shfl_sync(0xffffffffu, Gaussian_ind, sample_y);
+		C[i].x = b1_shared[i << 3] + conditioning_projection[(ind_x * 64) + row];
+		C[i].y = b1_shared[i << 3] + conditioning_projection[(ind_y * 64) + row];
 	}
 
 	__syncwarp();
@@ -333,7 +288,7 @@ static __device__ __forceinline__ void Forward(
 	// *********************************************************************************************
 
 	#pragma unroll
-	for (int j = 0; j < 16; j += 2) {
+	for (int j = 0; j < fixed_encoding_size / 8; j += 2) {
 		int col = lane_mask_hi + (j << 4);
 		int j_swizzled = (col & -128) | ((col ^ mask_swizzle) & 112);
 		int addr = A1_shared + j_swizzled;
@@ -346,7 +301,7 @@ static __device__ __forceinline__ void Forward(
 				"=r"(A21),
 				"=r"(A12),
 				"=r"(A22)
-				: "r"(addr + (i * 8 * (128 * 2)))
+				: "r"(addr + (i * 8 * (64 * 2)))
 			);
 
 			asm volatile(
@@ -495,7 +450,7 @@ static __device__ __forceinline__ void Forward(
 // *** *** *** *** ***
 
 static __global__ void __launch_bounds__(threads_per_block, 1) Forward_training_CUDA_kernel(
-	half2 *conditioning_variable_ptr,
+	float *conditioning_projection_ptr,
 	float *features_P_hit_object_ptr,
 
 	half *A1_ptr,
@@ -526,6 +481,10 @@ static __global__ void __launch_bounds__(threads_per_block, 1) Forward_training_
 	float *kappa_ptr,
 
 	float T_threshold,
+	bool learned_opacity_enabled,
+	float learned_opacity_weight,
+	float learned_color_weight,
+	bool bounded_residual_color_enabled,
 
 	float4 *depth_reg_accums_ptr,
 	float reg_a,
@@ -536,9 +495,11 @@ static __global__ void __launch_bounds__(threads_per_block, 1) Forward_training_
 	float4 *normal_reg_accums_ptr
 ) {
 	extern __shared__ char scratchpad[];
+	constexpr int input_size = fixed_encoding_size;
+	constexpr int input_stride = 64;
 
 	half *A1_shared = (half *)scratchpad;
-	float *b1_shared = (float *)(A1_shared + (64 * 128));
+	float *b1_shared = (float *)(A1_shared + (64 * input_stride));
 	half *A2_shared = (half *)(b1_shared + 64);
 	float *b2_shared = (float *)(A2_shared + (64 * 64));
 	half *A3_shared = (half *)(b2_shared + 64);
@@ -547,9 +508,7 @@ static __global__ void __launch_bounds__(threads_per_block, 1) Forward_training_
 
 	// *********************************************************************************************
 
-	// !!! !!! !!!
 	int lane_id = threadIdx.x & 31;
-	// !!! !!! !!!
 
 	int lane_mask_lo = lane_id & 15;
 	int lane_mask_hi = lane_id & 16;
@@ -566,15 +525,15 @@ static __global__ void __launch_bounds__(threads_per_block, 1) Forward_training_
 
 	// *********************************************************************************************
 
-	int size = 64 * 128;
+	int size = 64 * input_size;
 
 	#pragma unroll
 	for (int i = threadIdx.x << 3; i < size; i += (threads_per_block * 8)) {
-		int row = i / 128;
-		int col = i - (row * 128);
+		int row = i / input_size;
+		int col = i - (row * input_size);
 		int col_swizzled = (col & -64) | ((((col & 63) >> 3) ^ (row & 7)) << 3);
 
-		__pipeline_memcpy_async(&A1_shared[(row * 128) + col_swizzled], &A1_ptr[i], 16);
+		__pipeline_memcpy_async(&A1_shared[(row * input_stride) + col_swizzled], &A1_ptr[i], 16);
 	}
 
 	__pipeline_commit();
@@ -641,17 +600,20 @@ static __global__ void __launch_bounds__(threads_per_block, 1) Forward_training_
 
 	// *********************************************************************************************
 
-	size = ((16 * 16) + (25 * 25) + (40 * 40) + (64 * 64)) * 2;
+	const int feature_count = ((16 * 16) + (25 * 25) + (40 * 40) + (64 * 64)) * 2;
+	size = feature_count & -4;
 
 	#pragma unroll
 	for (int i = threadIdx.x << 2; i < size; i += (threads_per_block * 4))
 		__pipeline_memcpy_async(&features_shared[i], &features_P_hit_object_ptr[i], 16);
+	if (threadIdx.x < feature_count - size)
+		features_shared[size + threadIdx.x] = features_P_hit_object_ptr[size + threadIdx.x];
 
 	__pipeline_commit();
 
 	// *********************************************************************************************
 
-	int A1_shared_int = (int)__cvta_generic_to_shared(A1_shared) + (lane_mask_lo * (128 * 2));
+	int A1_shared_int = (int)__cvta_generic_to_shared(A1_shared) + (lane_mask_lo * (input_stride * 2));
 	b1_shared += (lane_id >> 2);
 	int A2_shared_int = (int)__cvta_generic_to_shared(A2_shared) + (lane_mask_lo * (64 * 2));
 	b2_shared += (lane_id >> 2);
@@ -684,13 +646,13 @@ static __global__ void __launch_bounds__(threads_per_block, 1) Forward_training_
 
 		// *****************************************************************************************
 
-		float T = T_ptr[pixel_ind]; // !!! !!! !!!
-		float3 RGB_aggregated = bitmap_ptr[pixel_ind]; // !!! !!! !!!
+		float T = T_ptr[pixel_ind];
+		float3 RGB_aggregated = bitmap_ptr[pixel_ind];
 
 		// *****************************************************************************************
 
 		// Depth regularization
-		float4 depth_reg_accums = depth_reg_accums_ptr[pixel_ind]; // !!! !!! !!!
+		float4 depth_reg_accums = depth_reg_accums_ptr[pixel_ind];
 
 		// *****************************************************************************************
 
@@ -702,8 +664,8 @@ static __global__ void __launch_bounds__(threads_per_block, 1) Forward_training_
 
 		// *****************************************************************************************
 
-		int ind; // !!! !!! !!!
-		float t_hit; // !!! !!! !!!
+		int ind;
+		float t_hit;
 
 		// *****************************************************************************************
 
@@ -711,6 +673,15 @@ static __global__ void __launch_bounds__(threads_per_block, 1) Forward_training_
 		for (int i = 0; i < 16; ++i) {
 			ind = __ldcs(indices_hit_ptr + tid_clamped + (i * number_of_rays));
 			t_hit = __ldcs(t_hit_ptr + tid_clamped + (i * number_of_rays));
+
+			// All Tensor Core operations below are warp-wide.  Once no lane has a
+			// valid hit left (or every ray has already terminated), the remaining
+			// slots can only evaluate padded Gaussian 0 and are discarded later.
+			// Exit uniformly so the full-warp MMA/shuffle code remains well-defined.
+			const bool lane_has_work =
+				(tid < number_of_rays) && (ind != -1) && (T >= T_threshold);
+			if (!__any_sync(0xffffffffu, lane_has_work))
+				break;
 
 			int ind_clamped = (ind == -1) ? 0 : ind;
 
@@ -786,25 +757,20 @@ static __global__ void __launch_bounds__(threads_per_block, 1) Forward_training_
 
 			float4 RGBA;
 
-			// !!! !!! !!!
 			int lane_id = threadIdx.x & 31;
-			// !!! !!! !!!
 
 			// No buffering
 			#pragma unroll
 			for (int k = 0; k < 4; ++k) {
-				half2 B[16];
+				half2 B[max_input_size / 8];
 
 				GenerateInputTensor(
-					//uv, // HASH ENCODING
+					//uv, // LUT ENCODING
 					uv_normalized, // LUT ENCODING
 
 					v,
 
-					conditioning_variable_ptr,
-					ind_clamped,
-
-					//features_P_hit_object_ptr, // HASH ENCODING
+					//features_P_hit_object_ptr, // LUT ENCODING
 					features_shared, // LUT ENCODING
 
 					k,
@@ -820,6 +786,8 @@ static __global__ void __launch_bounds__(threads_per_block, 1) Forward_training_
 					b2_shared,
 					A3_shared_int,
 					b3_shared,
+					conditioning_projection_ptr,
+					ind_clamped,
 
 					k,
 					B,
@@ -844,10 +812,22 @@ static __global__ void __launch_bounds__(threads_per_block, 1) Forward_training_
 			}
 
 			// 3 x ReLU + Sigmoid
-			RGBA.x = fmaxf(RGBA.x, 0.0f);
-			RGBA.y = fmaxf(RGBA.y, 0.0f);
-			RGBA.z = fmaxf(RGBA.z, 0.0f);
+			if (bounded_residual_color_enabled) {
+				constexpr float log_two = 0.6931471805599453f;
+				RGBA.x = __expf(log_two * tanhf(RGBA.x));
+				RGBA.y = __expf(log_two * tanhf(RGBA.y));
+				RGBA.z = __expf(log_two * tanhf(RGBA.z));
+			} else {
+				RGBA.x = fmaxf(RGBA.x, 0.0f);
+				RGBA.y = fmaxf(RGBA.y, 0.0f);
+				RGBA.z = fmaxf(RGBA.z, 0.0f);
+			}
+			RGBA.x = __fmaf_rn(learned_color_weight, RGBA.x - 1.0f, 1.0f);
+			RGBA.y = __fmaf_rn(learned_color_weight, RGBA.y - 1.0f, 1.0f);
+			RGBA.z = __fmaf_rn(learned_color_weight, RGBA.z - 1.0f, 1.0f);
 			asm volatile ("rcp.approx.ftz.f32 %0, %1;" : "=f"(RGBA.w) : "f"(1.0f + __expf(-RGBA.w)));
+			RGBA.w = __fmaf_rn(learned_opacity_weight, RGBA.w - 1.0f, 1.0f);
+			if (!learned_opacity_enabled) RGBA.w = 1.0f;
 
 			// *************************************************************************************
 
@@ -858,25 +838,19 @@ static __global__ void __launch_bounds__(threads_per_block, 1) Forward_training_
 			float r_squared = __fmaf_rn(uv.x, uv.x, uv.y * uv.y);
 
 			// to maintain consistency of T computation between Forward and Backward method
-			// !!! !!! !!!
 			float r_squared_pow_kappa_minus_one = __powf(r_squared, kappa - 1.0f);
-			// !!! !!! !!!
 			if (isnan(r_squared_pow_kappa_minus_one))
 				r_squared_pow_kappa_minus_one = 0.0f;
-			// !!! !!! !!!
 
 			float r_squared_pow_kappa = r_squared * r_squared_pow_kappa_minus_one;
-			// !!! !!! !!!
 
-			float opacity = T * (opacity1 * __expf(-0.5f * kappa_inv * r_squared_pow_kappa) * RGBA.w); // !!! !!! !!!
+			float opacity = T * (opacity1 * __expf(-0.5f * kappa_inv * r_squared_pow_kappa) * RGBA.w);
 
 			if ((ind != -1) && (T >= T_threshold)) {
-				// !!! !!! !!!
 				// Paper: accumulate c_const * c_MLP with standard alpha compositing.
 				RGB_aggregated.x = __fmaf_rn(RGBA_param.x * RGBA.x, opacity, RGB_aggregated.x);
 				RGB_aggregated.y = __fmaf_rn(RGBA_param.y * RGBA.y, opacity, RGB_aggregated.y);
 				RGB_aggregated.z = __fmaf_rn(RGBA_param.z * RGBA.z, opacity, RGB_aggregated.z);
-				// !!! !!! !!!
 
 				T = T - opacity;
 
@@ -926,18 +900,16 @@ static __global__ void __launch_bounds__(threads_per_block, 1) Forward_training_
 				RGB_aggregated.y,
 				RGB_aggregated.z
 			);
-			t_min_ptr[pixel_ind] = (ind != -1) ? nextafter(t_hit, INFINITY) : INFINITY; // !!! !!! !!!
-			T_ptr[pixel_ind] = T; // !!! !!! !!!
+			t_min_ptr[pixel_ind] = (ind != -1) ? nextafter(t_hit, INFINITY) : INFINITY;
+			T_ptr[pixel_ind] = T;
 
 			// Depth regularization
-			depth_reg_accums_ptr[pixel_ind] = depth_reg_accums; // !!! !!! !!!
+			depth_reg_accums_ptr[pixel_ind] = depth_reg_accums;
 
 			// Normal regularization
-			normal_reg_accums_ptr[pixel_ind] = normal_reg_accums; // !!! !!! !!!
+			normal_reg_accums_ptr[pixel_ind] = normal_reg_accums;
 
-			// !!! !!! !!!
 			is_active_ptr[tid] = is_active;
-			// !!! !!! !!!
 		}
 
 		// *****************************************************************************************
@@ -947,7 +919,7 @@ static __global__ void __launch_bounds__(threads_per_block, 1) Forward_training_
 // *** *** *** *** ***
 
 void CPyOptiXFLARERenderer_CUDA::Forward_training(
-	half2 *conditioning_variable,
+	float *conditioning_projection,
 	float *features_P_hit_object,
 
 	half *A1,
@@ -984,11 +956,20 @@ void CPyOptiXFLARERenderer_CUDA::Forward_training(
 	cudaError_t error_CUDA;
 	CUresult error_CUDA_Driver_API;
 	OptixResult error_OptiX;
+	cudaEvent_t profile_events[7] = {};
+	if (profiling_enabled) {
+		forward_profile.Reset();
+		forward_profile.active_rays.push_back(number_of_rays);
+		CreateProfileEvents(profile_events);
+		RecordProfileEvent(profile_events[0], stream);
+	}
 
 	// *********************************************************************************************
 
+	constexpr int input_size = fixed_encoding_size;
+	constexpr int input_stride = 64;
 	const int size =
-		(sizeof(half) * 64 * 128) +
+		(sizeof(half) * 64 * input_stride) +
 		(sizeof(float) * 64) +
 		(sizeof(half) * 64 * 64) +
 		(sizeof(float) * 64) +
@@ -1017,6 +998,11 @@ void CPyOptiXFLARERenderer_CUDA::Forward_training(
 	} catch (...) {
 		throw 0;
 	}
+	if (profiling_enabled) {
+		RecordProfileEvent(profile_events[1], stream);
+		if (cudaEventSynchronize(profile_events[1]) != cudaSuccess) throw 0;
+		forward_profile.setup_ms += ElapsedProfileMs(profile_events[0], profile_events[1]);
+	}
 
 	// *********************************************************************************************
 
@@ -1031,12 +1017,30 @@ void CPyOptiXFLARERenderer_CUDA::Forward_training(
 
 	// *********************************************************************************************
 
-	// !!! !!! !!!
 	int pass_num = 0;
-	// !!! !!! !!!
+
+	const int initial_number_of_rays = number_of_rays;
+	stored_passes.clear();
+	hit_store_chunk = 0;
+	hit_store_offset = 0;
 
 	while (number_of_rays > 0) {
-		launchParams.ray_indices = ray_indices[pass_num & 1]; // !!! !!! !!!
+		if (profiling_enabled) RecordProfileEvent(profile_events[0], stream);
+		int *pass_ray_indices = ray_indices[pass_num & 1];
+		float *pass_t_hit = t_hit;
+		int *pass_indices_hit = indices_hit;
+		if (reuse_forward_hits) {
+			StoredPass pass = AllocateStoredPass(number_of_rays);
+			error_CUDA = cudaMemcpyAsync(pass.ray_indices, pass_ray_indices, sizeof(int) * number_of_rays, cudaMemcpyDeviceToDevice, stream);
+			if (error_CUDA != cudaSuccess) throw 0;
+			stored_passes.push_back(pass);
+			pass_ray_indices = pass.ray_indices;
+			pass_t_hit = pass.t_hit;
+			pass_indices_hit = pass.indices_hit;
+		}
+		launchParams.ray_indices = pass_ray_indices;
+		launchParams.t = pass_t_hit;
+		launchParams.indices = pass_indices_hit;
 
 		error_CUDA = cudaMemcpyAsync(launchParamsBuffer, &launchParams, sizeof(SLaunchParams) * 1, cudaMemcpyHostToDevice, stream);
 		if (error_CUDA != cudaSuccess) throw 0;
@@ -1044,6 +1048,7 @@ void CPyOptiXFLARERenderer_CUDA::Forward_training(
 		int counter_host = 0;
 		error_CUDA = cudaMemcpyToSymbolAsync(counter, &counter_host, sizeof(int) * 1, 0, cudaMemcpyHostToDevice, stream);
 		if (error_CUDA != cudaSuccess) throw 0;
+		if (profiling_enabled) RecordProfileEvent(profile_events[1], stream);
 
 		// *****************************************************************************************
 
@@ -1058,11 +1063,12 @@ void CPyOptiXFLARERenderer_CUDA::Forward_training(
 			1
 		);
 		if (error_OptiX != OPTIX_SUCCESS) throw 0;
+		if (profiling_enabled) RecordProfileEvent(profile_events[2], stream);
 
 		// *****************************************************************************************
 
 		Forward_training_CUDA_kernel<<<min((number_of_rays + (threads_per_block - 1)) / threads_per_block, SM_count), threads_per_block, size, stream>>>(
-			conditioning_variable,
+			conditioning_projection,
 			features_P_hit_object,
 
 			A1,
@@ -1073,8 +1079,8 @@ void CPyOptiXFLARERenderer_CUDA::Forward_training(
 			b3,
 
 			O, v,
-			ray_indices[pass_num & 1], // !!! !!! !!!
-			t_hit, indices_hit, t_min, T, is_active, bitmap,
+			pass_ray_indices,
+			pass_t_hit, pass_indices_hit, t_min, T, is_active, bitmap,
 
 			number_of_rays,
 
@@ -1083,6 +1089,10 @@ void CPyOptiXFLARERenderer_CUDA::Forward_training(
 			m, s, q, RGBA, kappa,
 
 			T_threshold,
+			learned_opacity_enabled,
+			learned_opacity_weight,
+			learned_color_weight,
+			bounded_residual_color_enabled,
 
 			depth_reg_accums,
 			reg_a,
@@ -1094,33 +1104,47 @@ void CPyOptiXFLARERenderer_CUDA::Forward_training(
 		);
 		error_CUDA = cudaGetLastError();
 		if (error_CUDA != cudaSuccess) throw 0;
+		if (profiling_enabled) RecordProfileEvent(profile_events[3], stream);
 
 		// *****************************************************************************************
 
 		try {
+			// The scan output must not overwrite the pass's hit buffer, which
+			// Backward may replay.
 			thrust::exclusive_scan(
 				thrust::cuda::par.on(stream),
 				thrust::device_pointer_cast(is_active),
 				thrust::device_pointer_cast(is_active) + number_of_rays,
-				thrust::device_pointer_cast(indices_hit) // !!! !!! !!!
+				thrust::device_pointer_cast(scan_output)
 			);
+			if (profiling_enabled) RecordProfileEvent(profile_events[4], stream);
 
 			thrust::scatter_if(
 				thrust::cuda::par.on(stream),
 				thrust::device_pointer_cast(ray_indices[pass_num & 1]),
 				thrust::device_pointer_cast(ray_indices[pass_num & 1]) + number_of_rays,
-				thrust::device_pointer_cast(indices_hit),
+				thrust::device_pointer_cast(scan_output),
 				thrust::device_pointer_cast(is_active),
 				thrust::device_pointer_cast(ray_indices[(pass_num + 1) & 1])
 			);
+			if (profiling_enabled) RecordProfileEvent(profile_events[5], stream);
 
-			// !!! !!! !!!
 			number_of_rays = thrust::reduce(
 				thrust::cuda::par.on(stream),
 				thrust::device_pointer_cast(is_active),
 				thrust::device_pointer_cast(is_active) + number_of_rays
 			);
-			// !!! !!! !!!
+			if (profiling_enabled) {
+				RecordProfileEvent(profile_events[6], stream);
+				if (cudaEventSynchronize(profile_events[6]) != cudaSuccess) throw 0;
+				forward_profile.pass_setup_ms += ElapsedProfileMs(profile_events[0], profile_events[1]);
+				forward_profile.optix_ms += ElapsedProfileMs(profile_events[1], profile_events[2]);
+				forward_profile.kernel_ms += ElapsedProfileMs(profile_events[2], profile_events[3]);
+				forward_profile.scan_ms += ElapsedProfileMs(profile_events[3], profile_events[4]);
+				forward_profile.scatter_ms += ElapsedProfileMs(profile_events[4], profile_events[5]);
+				forward_profile.reduce_ms += ElapsedProfileMs(profile_events[5], profile_events[6]);
+				forward_profile.active_rays.push_back(number_of_rays);
+			}
 		} catch (...) {
 			throw 0;
 		}
@@ -1128,5 +1152,14 @@ void CPyOptiXFLARERenderer_CUDA::Forward_training(
 		// *****************************************************************************************
 
 		++pass_num;
+	}
+	if (profiling_enabled) DestroyProfileEvents(profile_events);
+
+	if (reuse_forward_hits) {
+		stored_O = O;
+		stored_v = v;
+		stored_number_of_rays = initial_number_of_rays;
+		stored_T_threshold = T_threshold;
+		stored_geometry_version = geometry_version;
 	}
 }

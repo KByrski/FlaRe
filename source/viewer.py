@@ -23,6 +23,7 @@ os.environ.setdefault("FLARE_VIEWER_PTX", str(VIEWER_OUTPUT / "viewer_shaders.cu
 
 from checkpoint_io import load_model_checkpoint
 from evaluate import load_test_cameras
+from utils.descriptor_utils import pack_renderer_inputs
 
 
 def triple(values: list[float], name: str) -> np.ndarray:
@@ -124,12 +125,17 @@ def prepare_model(path: Path, device: torch.device) -> dict[str, torch.Tensor]:
     if "RGB" not in model:
         model["RGB"] = torch.ones((count, 3), dtype=torch.float32, device=device)
     model["RGB"] = model["RGB"].float().contiguous()
-    model["w1_fp16"] = torch.cat(
-        (model["w1_uv"], model["w1_v"], model["w1_conditioning"]), dim=1
-    ).to(torch.float16).contiguous()
+    (
+        model["conditioning_variable_fp16"],
+        model["w1_fp16"],
+    ) = pack_renderer_inputs(
+        model["conditioning_variable"],
+        model["w1_uv"],
+        model["w1_v"],
+        model["w1_conditioning"],
+    )
     model["w2_fp16"] = model["w2"].to(torch.float16).contiguous()
     model["w3_fp16"] = model["w3"].to(torch.float16).contiguous()
-    model["conditioning_variable_fp16"] = model["conditioning_variable"].to(torch.float16).contiguous()
     return model
 
 

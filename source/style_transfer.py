@@ -8,6 +8,36 @@ import torch.nn.functional as F
 from PIL import Image
 from tqdm import tqdm
 from torchvision import models, transforms
+import contextlib
+import time
+
+
+class PhaseTimer:
+    """Wall time per phase of a style optimization step (CUDA-synchronized); enabled with FLARE_STYLE_PROFILE=1."""
+
+    def __init__(self):
+        self.enabled = os.environ.get("FLARE_STYLE_PROFILE", "0") == "1"
+        self.total = {}
+
+    @contextlib.contextmanager
+    def __call__(self, name):
+        if not self.enabled:
+            yield
+            return
+        torch.cuda.synchronize()
+        start = time.perf_counter()
+        yield
+        torch.cuda.synchronize()
+        self.total[name] = self.total.get(name, 0.0) + time.perf_counter() - start
+
+    def report(self, steps):
+        if self.enabled and steps:
+            parts = ", ".join(f"{k} {1000 * v / steps:.1f}" for k, v in self.total.items())
+            print(f"[style profile] ms/step over {steps} steps: total {1000 * sum(self.total.values()) / steps:.1f}: {parts}",
+                  flush=True)
+
+
+TIMER = PhaseTimer()
 
 
 IMAGENET_TEMPLATES = (
@@ -109,6 +139,14 @@ class CLIPGaussianConfig:
     crop_size: int = 128
     num_crops: int = 64
     background: Tuple[float, float, float] = (0.0, 0.0, 0.0)
+    # CLIPGaussian train_style.py averages |render - gt| over the colour channels of background pixels; the default
+    # (False) sums the channels, i.e. a background term 3x larger for the same lambda_bg
+    background_channel_mean: bool = False
+    # multi-view consistency (not in CLIPGaussian): for a pair of views (v, p) of one step,
+    # 1 - cos(E(styled_v) - E(styled_p), E(base_v) - E(base_p)) with the ViT-B/32 embeddings of the loss
+    lambda_view_cons: float = 0.0
+    # VGG content features under fp16 autocast (~1.7x faster VGG; loss within ~1e-4 of fp32)
+    vgg_fp16: bool = False
 
 
 @dataclass
@@ -138,6 +176,20 @@ class LatentOptimizationConfig:
     geometry_grad_clip: float = 1.0
     min_s_coef: float = 0.00034641
     max_s_coef: float = 0.05
+    # Explicit per-primitive RGB (checkpoints trained with radiance_color_mode=bounded_residual). The default step
+    # matches CLIPGaussian's feature_lr 0.01 on the SH DC coefficient in colour space (colour = 0.5 + C0 * f_dc).
+    finetune_color: bool = True
+    color_lr: float = 0.01 * 0.28209479177387814
+    # Adam epsilon of the model/geometry/colour optimizer (3DGS and CLIPGaussian use 1e-15: per-primitive gradients
+    # are tiny, and the PyTorch default 1e-8 damps their updates).
+    adam_eps: float = 1e-8
+    # how the views of one step are drawn: "random" (independent cameras) or "neighbor" (pairs of a random camera and
+    # one of its pair_neighbors nearest cameras by camera centre)
+    view_pairing: str = "random"
+    pair_neighbors: int = 4
+
+
+COLOR_FINETUNE_KEYS = ("RGB",)
 
 
 APPEARANCE_FINETUNE_KEYS = (
@@ -241,6 +293,66 @@ class CLIPBackend:
         return normalize_features(self.model.encode_text(tokens))
 
 
+VIEW_CONS_DELTA = 0.05  # floor of the stylized CLIP step norm in the view-consistency term (unit-norm embeddings)
+
+
+def perspective_params(size: int, n: int, distortion_scale: float = 0.5) -> torch.Tensor:
+    """Corner end points of n torchvision RandomPerspective(distortion_scale) draws for a size x size image: (n, 4, 2)."""
+    half = size // 2
+    d = int(distortion_scale * half)
+    low = lambda: torch.randint(0, d + 1, (n,))  # noqa: E731
+    high = lambda: torch.randint(size - d - 1, size, (n,))  # noqa: E731
+    tl = torch.stack([low(), low()], 1)
+    tr = torch.stack([high(), low()], 1)
+    br = torch.stack([high(), high()], 1)
+    bl = torch.stack([low(), high()], 1)
+    return torch.stack([tl, tr, br, bl], 1)
+
+
+def perspective_grids(endpoints: torch.Tensor, size: int, device) -> torch.Tensor:
+    """Sampling grids of torchvision.transforms.functional.perspective (startpoints = image corners) for a batch of
+    end points (n, 4, 2): the coefficients of _get_perspective_coeffs and the grid of _perspective_grid."""
+    n = endpoints.shape[0]
+    start = torch.tensor([[0, 0], [size - 1, 0], [size - 1, size - 1], [0, size - 1]], dtype=torch.float64)
+    p1 = endpoints.to(torch.float64)
+    a = torch.zeros(n, 8, 8, dtype=torch.float64)
+    a[:, 0::2, 0] = p1[..., 0]
+    a[:, 0::2, 1] = p1[..., 1]
+    a[:, 0::2, 2] = 1
+    a[:, 1::2, 3] = p1[..., 0]
+    a[:, 1::2, 4] = p1[..., 1]
+    a[:, 1::2, 5] = 1
+    a[:, 0::2, 6] = -start[:, 0] * p1[..., 0]
+    a[:, 0::2, 7] = -start[:, 0] * p1[..., 1]
+    a[:, 1::2, 6] = -start[:, 1] * p1[..., 0]
+    a[:, 1::2, 7] = -start[:, 1] * p1[..., 1]
+    coeffs = torch.linalg.solve(a, start.reshape(8).expand(n, 8)).to(torch.float32).to(device)
+    theta1 = coeffs[:, :6].view(n, 2, 3)
+    theta2 = torch.stack([coeffs[:, 6], coeffs[:, 7], torch.ones_like(coeffs[:, 6])], 1).view(n, 1, 3).expand(n, 2, 3)
+    lin = torch.linspace(0.5, size - 0.5, steps=size, device=device)
+    base = torch.stack([lin.view(1, -1).expand(size, size), lin.view(-1, 1).expand(size, size),
+                        torch.ones(size, size, device=device)], -1).view(1, size * size, 3)
+    scale = torch.tensor([0.5 * size, 0.5 * size], device=device)
+    grid1 = base.expand(n, -1, -1).bmm(theta1.transpose(1, 2) / scale)
+    grid2 = base.expand(n, -1, -1).bmm(theta2.transpose(1, 2))
+    return (grid1 / grid2 - 1.0).view(n, size, size, 2)
+
+
+def batched_perspective_patches(image: torch.Tensor, crop: int, n: int, out_size: int = 224) -> torch.Tensor:
+    """n x [RandomCrop(crop) -> RandomPerspective(fill=0, p=1, distortion_scale=0.5) -> Resize(out_size)] of a
+    (1, C, H, W) image in three batched ops (same distributions and interpolation as the torchvision pipeline)."""
+    h, w = image.shape[-2:]
+    ys = torch.randint(0, h - crop + 1, (n,)).tolist()
+    xs = torch.randint(0, w - crop + 1, (n,)).tolist()
+    crops = torch.cat([image[..., y:y + crop, x:x + crop] for y, x in zip(ys, xs)], 0)
+    grids = perspective_grids(perspective_params(crop, n), crop, image.device)
+    # torchvision _apply_grid_transform with a fill value: sample an extra ones channel and blend with the fill (0)
+    sampled = F.grid_sample(torch.cat([crops, torch.ones_like(crops[:, :1])], 1), grids, mode="bilinear",
+                            padding_mode="zeros", align_corners=False)
+    warped = sampled[:, :-1] * sampled[:, -1:]
+    return F.interpolate(warped, size=(out_size, out_size), mode="bilinear", align_corners=False, antialias=True)
+
+
 class CLIPGaussianStyleLoss(torch.nn.Module):
     def __init__(self, config: CLIPGaussianConfig, device: torch.device):
         super().__init__()
@@ -293,10 +405,14 @@ class CLIPGaussianStyleLoss(torch.nn.Module):
         if self.vgg is None:
             return features
         x = imagenet_normalize(image)
-        for name, layer in self.vgg._modules.items():
-            x = layer(x)
-            if name in self.vgg_layers:
-                features[self.vgg_layers[name]] = x
+        last = max(int(name) for name in self.vgg_layers)
+        with torch.autocast("cuda", dtype=torch.float16, enabled=self.config.vgg_fp16):
+            for name, layer in self.vgg._modules.items():
+                x = layer(x)
+                if name in self.vgg_layers:
+                    features[self.vgg_layers[name]] = x.float()
+                if int(name) >= last:  # later layers do not contribute to the content loss
+                    break
         return features
 
     @torch.no_grad()
@@ -315,19 +431,21 @@ class CLIPGaussianStyleLoss(torch.nn.Module):
             new_size = (max(self.config.crop_size, int(h * scale)), max(self.config.crop_size, int(w * scale)))
             patch_source = F.interpolate(patch_source, size=new_size, mode="bilinear", align_corners=False)
 
-        patches = []
-        for _ in range(max(1, self.config.num_crops)):
-            patch = self.cropper(patch_source)
-            patch = self.augment(patch)
-            patches.append(patch)
-        return torch.cat(patches, dim=0)
+        if os.environ.get("FLARE_STYLE_SERIAL_PATCHES", "0") == "1":  # reference implementation (one crop at a time)
+            patches = []
+            for _ in range(max(1, self.config.num_crops)):
+                patch = self.cropper(patch_source)
+                patch = self.augment(patch)
+                patches.append(patch)
+            return torch.cat(patches, dim=0)
+        return batched_perspective_patches(patch_source, self.config.crop_size, max(1, self.config.num_crops))
 
     def background_loss(self, image: torch.Tensor, mask: Optional[torch.Tensor]) -> torch.Tensor:
         if not self.config.object_background or mask is None:
             return image.new_zeros(())
         background = image.new_tensor(self.config.background).view(1, 3, 1, 1)
         bg_mask = 1.0 - mask
-        denom = bg_mask.sum().clamp_min(1.0)
+        denom = bg_mask.sum().clamp_min(1.0) * (image.shape[1] if self.config.background_channel_mean else 1)
         return ((image - background).abs() * bg_mask).sum() / denom
 
     def forward(
@@ -336,39 +454,60 @@ class CLIPGaussianStyleLoss(torch.nn.Module):
         reference_image: torch.Tensor,
         mask: Optional[torch.Tensor] = None,
         reference: Optional[Dict[str, torch.Tensor]] = None,
+        partner: Optional[Tuple[torch.Tensor, torch.Tensor]] = None,
     ) -> Tuple[torch.Tensor, Dict[str, torch.Tensor]]:
+        """partner = (stylized CLIP embedding of the other view of the pair (constant), its base-render embedding)."""
         image = torch.nan_to_num(image, nan=0.0, posinf=1.0, neginf=0.0).clamp(0.0, 1.0)
         reference_image = torch.nan_to_num(reference_image, nan=0.0, posinf=1.0, neginf=0.0).clamp(0.0, 1.0)
         if reference is None:
             reference = self.prepare_reference(reference_image)
 
-        render_features = self.vgg_features(image)
-        content = image.new_zeros(())
-        for key, target in reference["vgg"].items():
-            content = content + F.mse_loss(render_features[key], target.detach())
+        with TIMER("loss_vgg_fwd"):
+            render_features = self.vgg_features(image)
+            content = image.new_zeros(())
+            for key, target in reference["vgg"].items():
+                content = content + F.mse_loss(render_features[key], target.detach())
 
         background = self.background_loss(image, mask)
         directional = image.new_zeros(())
         patch = image.new_zeros(())
+        view_cons = image.new_zeros(())
+        render_clip = None
 
         if self.needs_clip:
             source_clip = reference["clip"].detach()
-            render_clip = self.clip_backend.encode_image(image)
+            with TIMER("loss_clip_full_fwd"):
+                render_clip = self.clip_backend.encode_image(image)
             image_direction = normalize_features(render_clip - source_clip)
             directional = (1.0 - F.cosine_similarity(image_direction, self.style_direction, dim=-1)).mean()
 
-            patches = self.make_patches(image, mask)
-            patch_features = self.clip_backend.encode_image(patches)
+            with TIMER("loss_make_patches"):
+                patches = self.make_patches(image, mask)
+            with TIMER("loss_clip_patches_fwd"):
+                patch_features = self.clip_backend.encode_image(patches)
             patch_direction = normalize_features(patch_features - source_clip.repeat(patch_features.shape[0], 1))
             patch = (1.0 - F.cosine_similarity(patch_direction, self.style_direction.repeat(patch_features.shape[0], 1), dim=-1)).mean()
+
+            if self.config.lambda_view_cons > 0.0 and partner is not None:
+                # in fp32 (the CLIP model runs in fp16); the stylized step is normalized with a floor (VIEW_CONS_DELTA)
+                # so near-identical views do not produce exploding gradients
+                partner_styled, partner_base = partner
+                styled_step = render_clip.float() - partner_styled.detach().float()
+                base_step = source_clip.float() - partner_base.detach().float()
+                styled_dir = styled_step / torch.sqrt((styled_step ** 2).sum(-1, keepdim=True) + VIEW_CONS_DELTA ** 2)
+                base_dir = base_step / base_step.norm(dim=-1, keepdim=True).clamp_min(1e-6)
+                view_cons = (1.0 - (styled_dir * base_dir).sum(-1)).mean()
 
         total = (
             self.config.lambda_dir * directional
             + self.config.lambda_patch * patch
             + self.config.lambda_content * content
             + self.config.lambda_bg * background
+            + self.config.lambda_view_cons * view_cons
         )
         return total, {
+            "render_clip": render_clip.detach() if render_clip is not None else None,
+            "view_cons": view_cons.detach(),
             "total": total.detach(),
             "directional": directional.detach(),
             "patch": patch.detach(),
@@ -477,6 +616,9 @@ def style_optimizer_param_groups(
     appearance = [param for key, param in params.items() if key in APPEARANCE_FINETUNE_KEYS]
     if appearance:
         groups.append({"params": appearance, "lr": latent_config.model_lr})
+    color = [param for key, param in params.items() if key in COLOR_FINETUNE_KEYS]
+    if color and latent_config.color_lr > 0.0:
+        groups.append({"params": color, "lr": latent_config.color_lr})
 
     geometry_lrs = {
         "m": latent_config.geometry_lr_m,
@@ -496,13 +638,19 @@ def clamp_geometry_params(
     checkpoint: Dict[str, torch.Tensor],
     min_s_coef: float,
     max_s_coef: float,
+    base_log_s_bounds: Optional[Tuple[float, float]] = None,
 ) -> None:
+    """Clamp log-scales; the bounds are never tighter than the range of the loaded model (base_log_s_bounds),
+    so models trained with other scale limits are not altered before any style update."""
     if "s" not in checkpoint or "m" not in checkpoint:
         return
     with torch.no_grad():
         extent = torch.sqrt(((checkpoint["m"].max(0, keepdim=True)[0] - checkpoint["m"].min(0, keepdim=True)[0]) ** 2).sum(1)).item()
         max_s = max(min_s_coef, max_s_coef * max(extent / 2.0, min_s_coef))
-        checkpoint["s"].data.clamp_(min=float(np.log(min_s_coef)), max=float(np.log(max_s)))
+        low, high = float(np.log(min_s_coef)), float(np.log(max_s))
+        if base_log_s_bounds is not None:
+            low, high = min(low, base_log_s_bounds[0]), max(high, base_log_s_bounds[1])
+        checkpoint["s"].data.clamp_(min=low, max=high)
         for key in GEOMETRY_FINETUNE_KEYS:
             if key in checkpoint:
                 checkpoint[key].data.nan_to_num_(nan=0.0, posinf=0.0, neginf=0.0)
@@ -533,6 +681,27 @@ def sample_view_indices(num_cameras: int, batch_size: int, device: torch.device)
     if batch_size == num_cameras:
         return list(range(num_cameras))
     return torch.randperm(num_cameras, device=device)[:batch_size].cpu().tolist()
+
+
+def camera_neighbors(cameras: Sequence, k: int) -> np.ndarray:
+    """Indices of the k nearest cameras (camera centres) of every camera."""
+    centers = np.stack([-np.asarray(c.R) @ np.asarray(c.T) for c in cameras])
+    dist = np.linalg.norm(centers[:, None] - centers[None], axis=-1)
+    np.fill_diagonal(dist, np.inf)
+    return np.argsort(dist, axis=1)[:, :max(1, k)]
+
+
+def sample_view_pairs(num_cameras: int, num_pairs: int, neighbors: Optional[np.ndarray]) -> Sequence[int]:
+    """[a0, b0, a1, b1, ...]: random cameras a and, for each, a random one of its nearest cameras (neighbors) or
+    another random camera (neighbors is None)."""
+    out = []
+    for a in np.random.choice(num_cameras, size=num_pairs, replace=num_pairs > num_cameras).tolist():
+        if neighbors is not None:
+            b = int(np.random.choice(neighbors[a]))
+        else:
+            b = int(np.random.choice([i for i in range(num_cameras) if i != a]))
+        out += [a, b]
+    return out
 
 
 def tensor_tree_to(value, device, detach: bool = False):
@@ -630,6 +799,14 @@ def optimize_latent_style(
     loss_fn = CLIPGaussianStyleLoss(style_config, device).to(device)
     all_cameras = list(cameras)
     views_per_step = max(1, min(latent_config.num_views, len(all_cameras)))
+    # pairs of views per step (consistency term or neighbour pairing); needs an even number of views >= 2
+    paired_views = views_per_step >= 2 and (style_config.lambda_view_cons > 0.0 or latent_config.view_pairing == "neighbor")
+    if paired_views and views_per_step % 2:
+        raise ValueError("view pairs need an even --style_num_views")
+    neighbors = camera_neighbors(all_cameras, latent_config.pair_neighbors) \
+        if paired_views and latent_config.view_pairing == "neighbor" else None
+    if style_config.lambda_view_cons > 0.0 and views_per_step < 2:
+        raise ValueError("--lambda_view_cons needs --style_num_views >= 2")
     reference_checkpoint = dict(checkpoint)
     base_conditioning = base_conditioning.detach()
     model_params = {}
@@ -642,12 +819,18 @@ def optimize_latent_style(
             finetune_keys.remove("w1_v")
         if latent_config.finetune_geometry:
             finetune_keys.extend(GEOMETRY_FINETUNE_KEYS)
+        if latent_config.finetune_color and "RGB" in checkpoint:
+            finetune_keys.extend(COLOR_FINETUNE_KEYS)
         checkpoint, model_originals = prepare_style_checkpoint(checkpoint, finetune_keys)
         model_params = {key: checkpoint[key] for key in model_originals}
         geometry_params = {key: checkpoint[key] for key in GEOMETRY_FINETUNE_KEYS if key in model_params}
         param_groups = style_optimizer_param_groups(model_params, latent_config)
         if param_groups:
-            model_optimizer = torch.optim.Adam(param_groups)
+            model_optimizer = torch.optim.Adam(param_groups, eps=latent_config.adam_eps)
+
+    base_log_s_bounds = None
+    if "s" in checkpoint:
+        base_log_s_bounds = (float(checkpoint["s"].detach().min()), float(checkpoint["s"].detach().max()))
 
     gamma = torch.zeros(base_conditioning.shape[1], dtype=torch.float32, device=device, requires_grad=True)
     beta = torch.zeros(base_conditioning.shape[1], dtype=torch.float32, device=device, requires_grad=True)
@@ -711,24 +894,46 @@ def optimize_latent_style(
             )
             styled_fp16 = styled_conditioning.detach().to(torch.float16)
             grad_conditioning = torch.zeros_like(base_conditioning)
-            metric_sums = {"total": 0.0, "directional": 0.0, "patch": 0.0, "content": 0.0, "background": 0.0}
-            batch_indices = sample_view_indices(len(all_cameras), views_per_step, device)
+            metric_sums = {"total": 0.0, "directional": 0.0, "patch": 0.0, "content": 0.0, "background": 0.0,
+                           "view_cons": 0.0}
+            if paired_views:
+                batch_indices = sample_view_pairs(len(all_cameras), views_per_step // 2, neighbors)
+            else:
+                batch_indices = sample_view_indices(len(all_cameras), views_per_step, device)
+            styled_clip = {}  # position in the batch -> stylized CLIP embedding (constant) for the consistency term
 
-            for camera_idx in batch_indices:
+            for position, camera_idx in enumerate(batch_indices):
                 camera = all_cameras[camera_idx]
-                original, mask, reference = get_view_reference(camera_idx)
-                img_unclamped, *camera_cache = forward_training(
-                    renderer, checkpoint, camera, styled_fp16, render_args, width, height
-                )
+                partner = None
+                if paired_views and style_config.lambda_view_cons > 0.0:
+                    other = position + 1 if position % 2 == 0 else position - 1
+                    other_idx = batch_indices[other]
+                    if other not in styled_clip:  # first view of the pair: embed the (not yet rendered) partner
+                        with torch.no_grad(), TIMER("partner_render"):
+                            partner_flat = forward_inference(renderer, checkpoint, all_cameras[other_idx],
+                                                             styled_conditioning.detach(), render_args, width, height)
+                            styled_clip[other] = loss_fn.clip_backend.encode_image(
+                                flat_rgb_to_bchw(partner_flat, height, width)).detach()
+                    partner = (styled_clip[other], baseline_reference_cache[other_idx][2]["clip"].to(device))
+                with TIMER("reference_to_gpu"):
+                    original, mask, reference = get_view_reference(camera_idx)
+                with TIMER("render_fwd"):
+                    img_unclamped, *camera_cache = forward_training(
+                        renderer, checkpoint, camera, styled_fp16, render_args, width, height
+                    )
                 finite = torch.isfinite(img_unclamped)
                 img_clean = torch.nan_to_num(img_unclamped, nan=0.0, posinf=1.0, neginf=0.0)
                 img_for_loss = torch.clamp(img_clean, 0.0, 1.0).detach().requires_grad_(True)
                 image = flat_rgb_to_bchw(img_for_loss, height, width)
 
-                loss, metrics = loss_fn(image, original, mask, reference)
-                loss.backward()
+                loss, metrics = loss_fn(image, original, mask, reference, partner)
+                if metrics["render_clip"] is not None:
+                    styled_clip[position] = metrics["render_clip"]
+                with TIMER("loss_bwd_vgg_clip"):
+                    loss.backward()
 
-                dloss_dimage = img_for_loss.grad.detach() * finite
+                # non-finite image gradients (e.g. an fp16 overflow in the CLIP backward) would poison every parameter
+                dloss_dimage = torch.nan_to_num(img_for_loss.grad.detach(), nan=0.0, posinf=0.0, neginf=0.0) * finite
                 if model_optimizer is None:
                     grad_conditioning += backward_conditioning(
                         renderer,
@@ -743,18 +948,19 @@ def optimize_latent_style(
                         height,
                     )
                 else:
-                    model_grads = backward_model(
-                        renderer,
-                        checkpoint,
-                        styled_fp16,
-                        tuple(camera_cache),
-                        img_unclamped,
-                        img_for_loss.detach(),
-                        dloss_dimage,
-                        render_args,
-                        width,
-                        height,
-                    )
+                    with TIMER("render_bwd"):
+                        model_grads = backward_model(
+                            renderer,
+                            checkpoint,
+                            styled_fp16,
+                            tuple(camera_cache),
+                            img_unclamped,
+                            img_for_loss.detach(),
+                            dloss_dimage,
+                            render_args,
+                            width,
+                            height,
+                        )
                     grad_conditioning += model_grads["conditioning_variable"]
                     assign_model_grads(model_params, model_grads, 1.0 / len(batch_indices))
                 for key in metric_sums:
@@ -772,31 +978,46 @@ def optimize_latent_style(
                     torch.nn.utils.clip_grad_norm_(appearance_params, latent_config.model_grad_clip)
                 if geometry_params:
                     apply_scale_regularization(geometry_params, latent_config.scale_reg_weight)
-                    torch.nn.utils.clip_grad_norm_(geometry_params.values(), latent_config.geometry_grad_clip)
-                model_optimizer.step()
+                    if latent_config.geometry_grad_clip > 0.0:  # <= 0 disables clipping
+                        torch.nn.utils.clip_grad_norm_(geometry_params.values(), latent_config.geometry_grad_clip)
+                with TIMER("optimizer_step"):
+                    model_optimizer.step()
+                if "RGB" in model_params:
+                    with torch.no_grad():
+                        checkpoint["RGB"].data.clamp_(min=0.0)  # as in training
+                        checkpoint["RGBA"] = torch.cat(
+                            (checkpoint["RGB"].detach(), checkpoint["A"].detach()), 1
+                        ).contiguous()
                 if geometry_params:
-                    clamp_geometry_params(checkpoint, latent_config.min_s_coef, latent_config.max_s_coef)
+                    clamp_geometry_params(
+                        checkpoint, latent_config.min_s_coef, latent_config.max_s_coef, base_log_s_bounds
+                    )
                     if update_geometry is not None:
-                        update_geometry(renderer, checkpoint)
+                        with TIMER("update_geometry"):
+                            update_geometry(renderer, checkpoint)
             optimizer.step()
 
-            with torch.no_grad():
-                preview_conditioning = latent_style_conditioning(
-                    base_conditioning,
-                    gamma.detach(),
-                    beta.detach(),
-                    latent_config.strength,
-                    latent_config.latent_clip,
-                    latent_config.latent_mode,
-                )
-                preview_flat = forward_inference(
-                    renderer, checkpoint, all_cameras[batch_indices[0]], preview_conditioning, render_args, width, height
-                )
-                preview_stats = torch.nan_to_num(preview_flat, nan=0.0, posinf=1.0, neginf=0.0)
-
-            if step % latent_config.save_every == 0 or step == latent_config.steps - 1:
+            save_preview = step % latent_config.save_every == 0 or step == latent_config.steps - 1
+            if not save_preview:  # image statistics of the log from the last training render of the step
+                preview_stats = img_clean.detach()
+            if save_preview:
+                with torch.no_grad(), TIMER("preview_render"):
+                    preview_conditioning = latent_style_conditioning(
+                        base_conditioning,
+                        gamma.detach(),
+                        beta.detach(),
+                        latent_config.strength,
+                        latent_config.latent_clip,
+                        latent_config.latent_mode,
+                    )
+                    preview_flat = forward_inference(
+                        renderer, checkpoint, all_cameras[batch_indices[0]], preview_conditioning, render_args, width, height
+                    )
+                    preview_stats = torch.nan_to_num(preview_flat, nan=0.0, posinf=1.0, neginf=0.0)
                 save_flat_rgb(preview_flat, height, width, os.path.join(style_dir, f"step_{step:05d}.png"))
 
+            log_timer = TIMER("logging")
+            log_timer.__enter__()
             n = len(batch_indices)
             objective = metric_sums["total"] / n + float(latent_reg.detach()) + float(model_reg.detach())
             progress.set_postfix(
@@ -809,6 +1030,7 @@ def optimize_latent_style(
                 f"{step} objective={objective} "
                 f"directional={metric_sums['directional'] / n} patch={metric_sums['patch'] / n} "
                 f"content={metric_sums['content'] / n} background={metric_sums['background'] / n} "
+                f"view_cons={metric_sums['view_cons'] / n} "
                 f"latent={float(latent_reg.detach())} model={float(model_reg.detach())} "
                 f"image_min={float(preview_stats.min())} "
                 f"image_mean={float(preview_stats.mean())} image_max={float(preview_stats.max())} "
@@ -819,6 +1041,9 @@ def optimize_latent_style(
                 f"views={','.join(str(idx) for idx in batch_indices)}\n"
             )
             log.flush()
+            log_timer.__exit__(None, None, None)
+            if TIMER.enabled and (step + 1) % 50 == 0:
+                TIMER.report(step + 1)
 
     styled_conditioning = latent_style_conditioning(
         base_conditioning,

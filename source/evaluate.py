@@ -21,7 +21,8 @@ import torch
 
 SOURCE_DIR = Path(__file__).resolve().parent
 PROJECT_DIR = SOURCE_DIR.parent
-RENDERER_DIR = SOURCE_DIR / "renderer" / "output"
+# FLARE_RENDERER_DIR selects another build of the extension (e.g. a test build).
+RENDERER_DIR = Path(os.environ.get("FLARE_RENDERER_DIR", SOURCE_DIR / "renderer" / "output"))
 
 if str(RENDERER_DIR) not in sys.path:
     sys.path.insert(0, str(RENDERER_DIR))
@@ -37,6 +38,9 @@ from scene.dataset_readers import sceneLoadTypeCallbacks
 from utils.camera_utils import cameraList_from_camInfos
 from utils.image_utils import psnr
 from utils.loss_utils import ssim
+from utils.edge_metrics import reference_edge_metrics
+from utils.descriptor_utils import pack_renderer_inputs
+from utils.camera_exposure import interpolate_exposure, pose_knn
 
 
 MIB = 1024.0 * 1024.0
@@ -86,19 +90,79 @@ def parse_args() -> argparse.Namespace:
         "--ray_termination_T_threshold_inference", type=float, default=0.01
     )
     parser.add_argument(
+        "--radiance_opacity_mode",
+        choices=("auto", "learned", "explicit_only"),
+        default="auto",
+        help=(
+            "Decoder opacity policy. 'auto' reads checkpoint metadata and "
+            "falls back to 'learned' for historical checkpoints."
+        ),
+    )
+    parser.add_argument(
+        "--learned_opacity_weight",
+        type=float,
+        default=None,
+        help=(
+            "Override the opacity decoder blend in [0, 1]. By default it is "
+            "reconstructed from checkpoint metadata and the selected iteration."
+        ),
+    )
+    parser.add_argument(
+        "--learned_color_weight",
+        type=float,
+        default=None,
+        help=(
+            "Override the RGB decoder blend in [0, 1]. By default it is "
+            "reconstructed from checkpoint metadata and the selected iteration."
+        ),
+    )
+    parser.add_argument(
+        "--radiance_color_mode",
+        choices=("auto", "relu", "bounded_residual"),
+        default="auto",
+        help="RGB decoder parameterization; 'auto' reads checkpoint metadata.",
+    )
+    parser.add_argument(
         "--skip_metrics",
         action="store_true",
         help="Render the complete test set without calculating PSNR/SSIM/LPIPS.",
     )
+    parser.add_argument(
+        "--checkpoint_role",
+        default="best",
+        help=(
+            "Checkpoint to evaluate: 'best' (default) or a role recorded in "
+            "checkpoint_metadata.json, e.g. 'best_at_10000' saved by "
+            "--best_checkpoint_snapshot_interval."
+        ),
+    )
+    parser.add_argument(
+        "--output_name",
+        default="evaluation.json",
+        help="File name of the result in <model_path>/stats.",
+    )
     return parser.parse_args()
 
 
-def find_best_iteration(model_path: Path) -> tuple[int, float, Path, Path]:
+def find_best_iteration(model_path: Path, role: str = "best") -> tuple[int, float, Path, Path]:
     metadata_path = model_path / "checkpoints" / "checkpoint_metadata.json"
-    rolling_checkpoint = model_path / "checkpoints" / "best.checkpoint"
+    rolling_checkpoint = model_path / "checkpoints" / f"{role}.checkpoint"
+    if role != "best" and not (metadata_path.is_file() and rolling_checkpoint.is_file()):
+        raise FileNotFoundError(f"Checkpoint role {role!r} not found in {model_path}")
     if metadata_path.is_file() and rolling_checkpoint.is_file():
         metadata = json.loads(metadata_path.read_text(encoding="utf-8"))
-        best = metadata.get("best", {})
+        best = metadata.get(role, {})
+        if role != "best" and "iteration" in best and "value" not in best:
+            # Roles such as "last" record only the iteration; report the PSNR logged at that
+            # iteration (or -1 when it was not logged) instead of falling back to "best".
+            stats_path = model_path / "stats" / "PSNR_test_FlaRe.txt"
+            logged = -1.0
+            if stats_path.is_file():
+                for line in stats_path.read_text(encoding="utf-8").splitlines():
+                    match = PSNR_LINE.match(line)
+                    if match is not None and int(match.group("iteration")) == int(best["iteration"]):
+                        logged = float(match.group("value"))
+            return int(best["iteration"]), logged, stats_path, rolling_checkpoint
         if "iteration" in best and "value" in best:
             metric_name = str(best.get("metric", "PSNR_test_FlaRe"))
             return (
@@ -143,6 +207,83 @@ def find_best_iteration(model_path: Path) -> tuple[int, float, Path, Path]:
         )
 
     return iteration, logged_psnr, stats_path, checkpoint_path
+
+
+def resolve_radiance_opacity_mode(model_path: Path, requested: str) -> str:
+    if requested != "auto":
+        return requested
+    metadata_path = model_path / "checkpoints" / "checkpoint_metadata.json"
+    if metadata_path.is_file():
+        metadata = json.loads(metadata_path.read_text(encoding="utf-8"))
+        stored = metadata.get("radiance", {}).get("opacity_mode")
+        if stored in ("learned", "explicit_only"):
+            return stored
+    return "learned"
+
+
+def resolve_learned_color_weight(
+    model_path: Path, iteration: int, requested: float | None
+) -> float:
+    if requested is not None:
+        if not 0.0 <= requested <= 1.0:
+            raise ValueError("learned_color_weight must be in [0, 1]")
+        return requested
+    metadata_path = model_path / "checkpoints" / "checkpoint_metadata.json"
+    if not metadata_path.is_file():
+        return 1.0
+    metadata = json.loads(metadata_path.read_text(encoding="utf-8"))
+    radiance = metadata.get("radiance", {})
+    start = int(radiance.get("color_transition_start_iteration", -1))
+    end = int(radiance.get("color_transition_end_iteration", -1))
+    if start < 0 and end < 0:
+        return 1.0
+    if not 0 <= start < end:
+        raise ValueError(
+            f"Invalid radiance color transition in {metadata_path}: {start}, {end}"
+        )
+    return float(np.clip((iteration - start) / (end - start), 0.0, 1.0))
+
+
+def resolve_learned_opacity_weight(
+    model_path: Path, iteration: int, requested: float | None
+) -> float:
+    if requested is not None:
+        if not 0.0 <= requested <= 1.0:
+            raise ValueError("learned_opacity_weight must be in [0, 1]")
+        return requested
+    metadata_path = model_path / "checkpoints" / "checkpoint_metadata.json"
+    if not metadata_path.is_file():
+        return 1.0
+    metadata = json.loads(metadata_path.read_text(encoding="utf-8"))
+    radiance = metadata.get("radiance", {})
+    start = int(radiance.get("opacity_transition_start_iteration", -1))
+    end = int(radiance.get("opacity_transition_end_iteration", -1))
+    maximum_weight = float(radiance.get("opacity_maximum_weight", 1.0))
+    if not 0.0 <= maximum_weight <= 1.0:
+        raise ValueError(
+            f"Invalid maximum opacity weight in {metadata_path}: {maximum_weight}"
+        )
+    if start < 0 and end < 0:
+        return maximum_weight
+    if not 0 <= start < end:
+        raise ValueError(
+            f"Invalid radiance opacity transition in {metadata_path}: {start}, {end}"
+        )
+    return maximum_weight * float(
+        np.clip((iteration - start) / (end - start), 0.0, 1.0)
+    )
+
+
+def resolve_radiance_color_mode(model_path: Path, requested: str) -> str:
+    if requested != "auto":
+        return requested
+    metadata_path = model_path / "checkpoints" / "checkpoint_metadata.json"
+    if metadata_path.is_file():
+        metadata = json.loads(metadata_path.read_text(encoding="utf-8"))
+        stored = metadata.get("radiance", {}).get("color_mode")
+        if stored in ("relu", "bounded_residual"):
+            return stored
+    return "relu"
 
 
 def load_test_cameras(args: argparse.Namespace) -> list[dict[str, object]]:
@@ -210,6 +351,60 @@ def load_model(checkpoint_path: Path, device: torch.device) -> dict[str, object]
     return load_model_checkpoint(checkpoint_path, device)
 
 
+def resolve_test_camera_exposure(
+    model_path: Path,
+    checkpoint_iteration: int,
+    views: list[dict[str, object]],
+) -> tuple[torch.Tensor, torch.Tensor] | None:
+    """Infer held-out exposure only from the selected training checkpoint."""
+    metadata_path = model_path / "checkpoints" / "checkpoint_metadata.json"
+    if not metadata_path.is_file():
+        return None
+    metadata = json.loads(metadata_path.read_text(encoding="utf-8"))
+    configuration = metadata.get("camera_exposure", {})
+    if not configuration.get("enabled", False):
+        return None
+    selected = None
+    # best/last first; best_at_<iteration> snapshots hold the same state.
+    roles = ["best", "last"] + sorted(
+        role for role in metadata if role.startswith("best_at_")
+    )
+    for role in roles:
+        candidate = metadata.get(role, {})
+        if not isinstance(candidate, dict):
+            continue
+        if int(candidate.get("iteration", -1)) == checkpoint_iteration:
+            selected = candidate.get("camera_exposure_state")
+            if selected is not None:
+                break
+    if selected is None:
+        raise ValueError(
+            "camera exposure is enabled but the selected checkpoint has no state"
+        )
+
+    train_origins = torch.tensor(
+        configuration["training_origins"], dtype=torch.float32
+    )
+    train_forwards = torch.tensor(
+        configuration["training_forwards"], dtype=torch.float32
+    )
+    test_origins = torch.stack([view["origin"] for view in views])
+    test_forwards = torch.stack([view["forward"] for view in views])
+    neighbor_indices, neighbor_weights = pose_knn(
+        train_origins,
+        train_forwards,
+        test_origins,
+        test_forwards,
+        neighbors=int(configuration["neighbors"]),
+        orientation_weight=float(configuration["orientation_weight"]),
+    )
+    log_gain = torch.tensor(selected["log_gain"], dtype=torch.float32)
+    bias = torch.tensor(selected["bias"], dtype=torch.float32)
+    return interpolate_exposure(
+        log_gain, bias, neighbor_indices, neighbor_weights
+    )
+
+
 def process_gpu_memory_mb() -> tuple[float, str]:
     """Return this process' current GPU memory, including native CUDA/OptiX allocations."""
     try:
@@ -246,6 +441,8 @@ def render_one(
     model: dict[str, object],
     args: argparse.Namespace,
     device: torch.device,
+    exposure_log_gain: torch.Tensor | None = None,
+    exposure_bias: torch.Tensor | None = None,
 ) -> tuple[torch.Tensor, float, float, str]:
     width = int(view["width"])
     height = int(view["height"])
@@ -318,8 +515,16 @@ def render_one(
     elapsed_seconds = start.elapsed_time(end) / 1000.0
     memory_mb, memory_source = process_gpu_memory_mb()
 
+    image = image.clamp(0.0, 1.0)
+    if exposure_log_gain is not None:
+        if exposure_bias is None:
+            raise ValueError("exposure bias is required with exposure gain")
+        image = (
+            torch.exp(exposure_log_gain.to(device)) * image
+            + exposure_bias.to(device)
+        ).clamp(0.0, 1.0)
     image_chw = (
-        image.clamp(0.0, 1.0)
+        image
         .reshape(height, width, 3)
         .permute(2, 0, 1)
         .contiguous()
@@ -346,9 +551,15 @@ def render_dataset(
     args: argparse.Namespace,
     device: torch.device,
     renders_path: Path,
+    test_exposure: tuple[torch.Tensor, torch.Tensor] | None = None,
 ) -> tuple[list[torch.Tensor], dict[str, object]]:
     # Warm up module loading/JIT paths without including them in FPS.
-    render_one(mode, renderer, views[0], model, args, device)
+    warmup_gain = None if test_exposure is None else test_exposure[0][0:1]
+    warmup_bias = None if test_exposure is None else test_exposure[1][0:1]
+    render_one(
+        mode, renderer, views[0], model, args, device,
+        warmup_gain, warmup_bias,
+    )
     torch.cuda.synchronize()
 
     images: list[torch.Tensor] = []
@@ -358,8 +569,11 @@ def render_dataset(
 
     print(f"Rendering test split with {mode} ({len(views)} views)...", flush=True)
     for index, view in enumerate(views):
+        exposure_gain = None if test_exposure is None else test_exposure[0][index:index + 1]
+        exposure_bias = None if test_exposure is None else test_exposure[1][index:index + 1]
         image, elapsed, used_memory, memory_source = render_one(
-            mode, renderer, view, model, args, device
+            mode, renderer, view, model, args, device,
+            exposure_gain, exposure_bias,
         )
         if not args.skip_metrics:
             images.append(image)
@@ -390,30 +604,62 @@ def calculate_metrics(
     views: list[dict[str, object]],
     lpips_vgg: LPIPS,
     device: torch.device,
-) -> dict[str, float]:
+) -> dict[str, object]:
     psnr_values: list[float] = []
     ssim_values: list[float] = []
     lpips_values: list[float] = []
+    edge_metric_values: dict[str, list[float]] = {}
+    per_view: list[dict[str, object]] = []
 
     with torch.no_grad():
         for image, view in zip(images, views):
             rendered = image.unsqueeze(0).to(device)
             ground_truth = view["ground_truth"].unsqueeze(0).to(device)
-            psnr_values.append(float(psnr(rendered, ground_truth).mean().item()))
-            ssim_values.append(float(ssim(rendered, ground_truth).item()))
-            lpips_values.append(float(lpips_vgg(rendered, ground_truth).item()))
+            view_psnr = float(psnr(rendered, ground_truth).mean().item())
+            view_ssim = float(ssim(rendered, ground_truth).item())
+            view_lpips = float(lpips_vgg(rendered, ground_truth).item())
+            view_edge_metrics = reference_edge_metrics(rendered, ground_truth)
+            psnr_values.append(view_psnr)
+            ssim_values.append(view_ssim)
+            lpips_values.append(view_lpips)
+            for name, value in view_edge_metrics.items():
+                edge_metric_values.setdefault(name, []).append(value)
+            per_view.append(
+                {
+                    "name": str(view["name"]),
+                    "psnr": view_psnr,
+                    "ssim": view_ssim,
+                    "lpips_vgg": view_lpips,
+                    **view_edge_metrics,
+                }
+            )
 
-    return {
+    result: dict[str, object] = {
         "psnr": sum(psnr_values) / len(psnr_values),
         "ssim": sum(ssim_values) / len(ssim_values),
         "lpips_vgg": sum(lpips_values) / len(lpips_values),
+        "edge_definition": "top 10% GT Sobel luminance magnitude per view",
+        "per_view": per_view,
     }
+    result.update(
+        {
+            name: sum(values) / len(values)
+            for name, values in edge_metric_values.items()
+        }
+    )
+    return result
 
 
 def main() -> int:
     args = parse_args()
     args.scene_path = args.scene_path.expanduser().resolve()
     args.model_path = args.model_path.expanduser().resolve()
+    args.radiance_opacity_mode = resolve_radiance_opacity_mode(
+        args.model_path, args.radiance_opacity_mode
+    )
+    args.radiance_color_mode = resolve_radiance_color_mode(
+        args.model_path, args.radiance_color_mode
+    )
 
     if not torch.cuda.is_available():
         raise RuntimeError("CUDA is not available")
@@ -421,7 +667,13 @@ def main() -> int:
     torch.cuda.set_device(device)
 
     iteration, logged_psnr, psnr_path, checkpoint_path = find_best_iteration(
-        args.model_path
+        args.model_path, args.checkpoint_role
+    )
+    args.learned_color_weight = resolve_learned_color_weight(
+        args.model_path, iteration, args.learned_color_weight
+    )
+    args.learned_opacity_weight = resolve_learned_opacity_weight(
+        args.model_path, iteration, args.learned_opacity_weight
     )
     metric_name = psnr_path.stem
     print(
@@ -431,6 +683,14 @@ def main() -> int:
     print(f"Checkpoint: {checkpoint_path}", flush=True)
 
     views = load_test_cameras(args)
+    test_exposure = resolve_test_camera_exposure(
+        args.model_path, iteration, views
+    )
+    if test_exposure is not None:
+        print(
+            "Applying test exposure interpolated from training-camera poses.",
+            flush=True,
+        )
     model = load_model(checkpoint_path, device)
     gaussian_count = int(model["m"].shape[0])
     has_base_rgb = "RGB" in model
@@ -442,18 +702,27 @@ def main() -> int:
         (gaussian_count, 3), dtype=torch.float32, device=device
     )
     model["RGBA"] = torch.cat((rgb_for_abi, model["A"]), dim=1).contiguous()
-    model["w1_fp16"] = torch.cat(
-        (model["w1_uv"], model["w1_v"], model["w1_conditioning"]), dim=1
-    ).to(torch.float16).contiguous()
+    (
+        model["conditioning_variable_fp16"],
+        model["w1_fp16"],
+    ) = pack_renderer_inputs(
+        model["conditioning_variable"],
+        model["w1_uv"],
+        model["w1_v"],
+        model["w1_conditioning"],
+    )
     model["w2_fp16"] = model["w2"].to(torch.float16).contiguous()
     model["w3_fp16"] = model["w3"].to(torch.float16).contiguous()
-    model["conditioning_variable_fp16"] = model["conditioning_variable"].to(
-        torch.float16
-    ).contiguous()
 
     max_batch_size = max(int(view["width"]) * int(view["height"]) for view in views)
     renderer = flare_renderer.CPyOptiXFLARERenderer(
         args.number_of_sides, 11.3449, max_batch_size
+    )
+    renderer.SetLearnedOpacityEnabled(args.radiance_opacity_mode == "learned")
+    renderer.SetLearnedOpacityParameters(args.learned_opacity_weight, 0.0)
+    renderer.SetLearnedColorWeight(args.learned_color_weight)
+    renderer.SetBoundedResidualColorEnabled(
+        args.radiance_color_mode == "bounded_residual"
     )
     renderer.SetGeometry(
         model["m"],
@@ -469,7 +738,8 @@ def main() -> int:
     base_images: list[torch.Tensor] = []
     if has_base_rgb:
         base_images, base_results = render_dataset(
-            "base", renderer, views, model, args, device, renders_path
+            "base", renderer, views, model, args, device, renders_path,
+            test_exposure,
         )
         base_results["available"] = True
     else:
@@ -483,7 +753,8 @@ def main() -> int:
             "reason": "17-entry FlaRe-only checkpoint has no explicit base RGB",
         }
     flare_images, flare_results = render_dataset(
-        "FlaRe", renderer, views, model, args, device, renders_path
+        "FlaRe", renderer, views, model, args, device, renders_path,
+        test_exposure,
     )
     flare_results["available"] = True
 
@@ -504,6 +775,7 @@ def main() -> int:
         "test_resolutions": test_resolutions,
         "test_view_count": len(views),
         "selection": {
+            "checkpoint_role": args.checkpoint_role,
             "metric": metric_name,
             "metric_file": str(psnr_path),
             "iteration": iteration,
@@ -511,7 +783,14 @@ def main() -> int:
             "checkpoint": str(checkpoint_path),
         },
         "number_of_gaussians": gaussian_count,
-        "checkpoint_schema_entries": 18 if has_base_rgb else 17,
+        "radiance_opacity_mode": args.radiance_opacity_mode,
+        "learned_opacity_weight": args.learned_opacity_weight,
+        "radiance_color_mode": args.radiance_color_mode,
+        "learned_color_weight": args.learned_color_weight,
+        "camera_exposure_interpolated_from_training_poses": (
+            test_exposure is not None
+        ),
+        "checkpoint_schema_entries": model["checkpoint_schema_entries"],
         "checkpoint_training_time_seconds": model["training_time_seconds"],
         "resident_gpu_memory_mb": resident_memory_mb,
         "resident_gpu_memory_measurement": resident_memory_source,
@@ -528,7 +807,7 @@ def main() -> int:
 
     stats_path = args.model_path / "stats"
     stats_path.mkdir(parents=True, exist_ok=True)
-    output_path = stats_path / "evaluation.json"
+    output_path = stats_path / args.output_name
     output_path.write_text(
         json.dumps(evaluation, indent=2, allow_nan=False) + "\n", encoding="utf-8"
     )

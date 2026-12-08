@@ -8,9 +8,7 @@
 #include "CPyOptiXFLAREVIEWERRenderer_CUDA.h"
 #include "Header.cuh"
 
-// !!! !!! !!!
 #include "optix_function_table_definition.h" // Included only in one file
-// !!! !!! !!!
 
 // *** *** *** *** ***
 
@@ -328,9 +326,7 @@ CPyOptiXFLAREVIEWERRenderer_CUDA::CPyOptiXFLAREVIEWERRenderer_CUDA(
 	error_OptiX = optixSbtRecordPackHeader(hitgroupPG, &rec_hitgroup);
 	if (error_OptiX != OPTIX_SUCCESS) throw 0;
 
-	// !!! !!! !!!
 	hitgroupRecordsBuffer = NULL;
-	// !!! !!! !!!
 
 	// *********************************************************************************************
 
@@ -477,8 +473,8 @@ CPyOptiXFLAREVIEWERRenderer_CUDA::CPyOptiXFLAREVIEWERRenderer_CUDA(
 	// *********************************************************************************************
 
 	this->chi_square_squared_radius = chi_square_squared_radius;
-	instancesBuffer = NULL; // !!! !!! !!!
-	IASBuffer = NULL; // !!! !!! !!!
+	instancesBuffer = NULL;
+	IASBuffer = NULL;
 
 	// *********************************************************************************************
 
@@ -555,9 +551,9 @@ CPyOptiXFLAREVIEWERRenderer_CUDA::CPyOptiXFLAREVIEWERRenderer_CUDA(
 
 	// *********************************************************************************************
 
-	stack = (SStackEntry *)malloc(sizeof(SStackEntry) * (max_recursion_depth + 1)); // !!! !!! !!!
+	stack = (SStackEntry *)malloc(sizeof(SStackEntry) * (max_recursion_depth + 1));
 
-	for (int i = 0; i < max_recursion_depth + 1; ++i) { // !!! !!! !!!
+	for (int i = 0; i < max_recursion_depth + 1; ++i) {
 		error_CUDA = cudaMalloc(&stack[i].ray_indices_initial, sizeof(int) * max_batch_size);
 		if (error_CUDA != cudaSuccess) throw 0;
 
@@ -622,7 +618,6 @@ static __global__ void GenerateInstances(
 		bb = bb * s;			   float bc = q_param.y * cs; float bd = q_param.y * ds;
 		cc = cc * s;			   float cd = q_param.z * ds;       dd = dd * s;
 
-		// !!! !!! !!!
 		/*float scale_squared = 1.0f + ((2.0f * logf(opacity)) / chi_square_squared_radius);
 		scale_squared = (scale_squared < 0.0f) ? 0.0f : scale_squared;
 
@@ -630,9 +625,7 @@ static __global__ void GenerateInstances(
 
 		s_param.x *= scale;
 		s_param.y *= scale;*/
-		// !!! !!! !!!
 
-		// !!! !!! !!!
 		float scale_power = kappa * (11.3449f + (2.0f * logf(opacity)));
 		scale_power = (scale_power < 0.0f) ? 0.0f : scale_power;
 
@@ -640,7 +633,6 @@ static __global__ void GenerateInstances(
 
 		s_param.x *= scale;
 		s_param.y *= scale;
-		// !!! !!! !!!
 
 		float Q11 = s_param.x * (1.0f - cc - dd);
 		float Q12 = s_param.y * (bc - ad);
@@ -681,7 +673,7 @@ static __global__ void GenerateInstances(
 		base_address[13] = 0.0f;
 
 		// visibilityMask
-		base_address[14] = __uint_as_float(240); // !!! !!! !!! 11110000 !!! !!! !!!
+		base_address[14] = __uint_as_float(240); // 11110000
 
 		// flags
 		base_address[15] = __uint_as_float(OPTIX_INSTANCE_FLAG_NONE);
@@ -752,7 +744,7 @@ void CPyOptiXFLAREVIEWERRenderer_CUDA::SetGeometry(
 		error_CUDA = cudaFree(instancesBuffer);
 		if (error_CUDA != cudaSuccess) throw 0;
 	}
-	error_CUDA = cudaMalloc(&instancesBuffer, sizeof(OptixInstance) * ((number_of_Gaussians + number_of_mesh_instances + 31) & -32)); // !!! !!! !!!
+	error_CUDA = cudaMalloc(&instancesBuffer, sizeof(OptixInstance) * ((number_of_Gaussians + number_of_mesh_instances + 31) & -32));
 	if (error_CUDA != cudaSuccess) throw 0;
 
 	GenerateInstances<<<(number_of_Gaussians + 63) >> 6, 64, ((20 * 64) + 7) << 2>>>(
@@ -1037,7 +1029,7 @@ CPyOptiXFLAREVIEWERMeshInstance_CUDA CPyOptiXFLAREVIEWERRenderer_CUDA::CreateMes
 
 	instance.instance.instanceId = 0;
 	instance.instance.sbtOffset = sbtOffset;
-	instance.instance.visibilityMask = 15; // !!! !!! !!! 00001111 !!! !!! !!!;
+	instance.instance.visibilityMask = 15; // 00001111
 	instance.instance.flags = OPTIX_INSTANCE_FLAG_NONE;
 	// instance.instance.traversableHandle already set in optixAccelBuild
 	instance.instance.pad[0] = 0;

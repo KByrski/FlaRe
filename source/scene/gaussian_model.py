@@ -9,6 +9,7 @@
 # For inquiries contact  george.drettakis@inria.fr
 #
 
+import math
 import torch
 import numpy as np
 from utils.general_utils import inverse_sigmoid, get_expon_lr_func, build_rotation
@@ -20,6 +21,8 @@ from utils.sh_utils import RGB2SH
 from simple_knn._C import distCUDA2
 from utils.graphics_utils import BasicPointCloud
 from utils.general_utils import strip_symmetric, build_scaling_rotation
+from utils.random_utils import torch_generator
+from utils.descriptor_utils import SUPPORTED_DESCRIPTOR_DIMS, validate_descriptor_dim
 
 class GaussianModel:
 
@@ -42,7 +45,7 @@ class GaussianModel:
 
     # ### ### ### ### ###
 
-    def __init__(self): #, sh_degree : int):
+    def __init__(self, descriptor_dim=96, seed=0): #, sh_degree : int):
         """self.active_sh_degree = 0
         self.max_sh_degree = sh_degree  
         self._xyz = torch.empty(0)
@@ -59,12 +62,19 @@ class GaussianModel:
         self.spatial_lr_scale = 0
         self.setup_functions()"""
         
+        self.descriptor_dim = validate_descriptor_dim(descriptor_dim)
+        descriptor_dim = self.descriptor_dim
+        self.seed = int(seed)
+        self.densification_birth_iteration = None
+
         # Paper: "Global auto-decoder". The first layer consumes 8 LUT features,
-        # 24 view-direction features, and the 96D per-primitive descriptor z_i.
+        # the view-direction encoding and a per-primitive descriptor z_i. w1_v has
+        # room for four frequency levels (24 inputs); view_encoding_max_level = 1
+        # uses pi and 2*pi (12 inputs) and keeps the other columns at zero.
         # added
         self.w1_uv = torch.empty(64, 8, dtype=torch.float32, device="cuda")
         self.w1_v = torch.empty(64, 24, dtype=torch.float32, device="cuda")
-        self.w1_conditioning = torch.empty(64, 96, dtype=torch.float32, device="cuda")
+        self.w1_conditioning = torch.empty(64, descriptor_dim, dtype=torch.float32, device="cuda")
         self.b1 = torch.zeros(64, dtype=torch.float32, device="cuda")
         self.w2 = torch.empty(64, 64, dtype=torch.float32, device="cuda")
         self.b2 = torch.zeros(64, dtype=torch.float32, device="cuda")
@@ -75,17 +85,40 @@ class GaussianModel:
         self.features = torch.empty(13154, dtype=torch.float32, device="cuda")
         # ### ### ### ### ###
         
-        torch.nn.init.kaiming_normal_(self.w1_uv, mode='fan_in', nonlinearity='relu')
-        torch.nn.init.kaiming_normal_(self.w1_v, mode='fan_in', nonlinearity='relu')
-        torch.nn.init.kaiming_normal_(self.w1_conditioning, mode='fan_in', nonlinearity='relu')
-        torch.nn.init.kaiming_normal_(self.w2, mode='fan_in', nonlinearity='relu')
-        torch.nn.init.kaiming_normal_(self.w3, mode='fan_in', nonlinearity='relu')
-        torch.nn.init.uniform_(self.features, a=-1e-4, b=1e-4)
-        self.w1_uv *= 0.1
-        self.w1_v *= 0.1
-        self.w1_conditioning *= 0.1
-        self.w2 *= 0.1
-        self.w3 *= 0.1
+        torch.nn.init.kaiming_normal_(
+            self.w1_uv, mode='fan_in', nonlinearity='relu',
+            generator=torch_generator(self.seed, "w1_uv", "cuda"))
+        torch.nn.init.kaiming_normal_(
+            self.w1_v, mode='fan_in', nonlinearity='relu',
+            generator=torch_generator(self.seed, "w1_view", "cuda"))
+        # Generate a dimension-independent 96D master tensor and take a prefix.
+        # The common coordinates therefore contain the same standard-normal
+        # samples for every descriptor ablation. The dimension-dependent
+        # Kaiming scale preserves equal initial contribution variance.
+        descriptor_master = torch.randn(
+            (64, 96), dtype=torch.float32, device="cuda",
+            generator=torch_generator(self.seed, "w1_descriptor", "cuda"),
+        )
+        self.w1_conditioning.copy_(
+            descriptor_master[:, :descriptor_dim]
+            * math.sqrt(2.0 / descriptor_dim)
+        )
+        del descriptor_master
+        torch.nn.init.kaiming_normal_(
+            self.w2, mode='fan_in', nonlinearity='relu',
+            generator=torch_generator(self.seed, "w2", "cuda"))
+        torch.nn.init.kaiming_normal_(
+            self.w3, mode='fan_in', nonlinearity='relu',
+            generator=torch_generator(self.seed, "w3", "cuda"))
+        torch.nn.init.uniform_(
+            self.features, a=-1e-4, b=1e-4,
+            generator=torch_generator(self.seed, "lut", "cuda"))
+        with torch.no_grad():
+            self.w1_uv *= 0.1
+            self.w1_v *= 0.1
+            self.w1_conditioning *= 0.1
+            self.w2 *= 0.1
+            self.w3 *= 0.1
         # ### ### ### ### ###
         
         self.iteration = 0
@@ -183,15 +216,44 @@ class GaussianModel:
         
         # ### ### ### ### ###
         
+        opacity_initial_multiplier = float(
+            getattr(pp, "radiance_opacity_initial_multiplier", -1.0)
+        )
+        if opacity_initial_multiplier != -1.0:
+            if not 0.0 < opacity_initial_multiplier < 1.0:
+                raise ValueError(
+                    "radiance_opacity_initial_multiplier must be -1 "
+                    "(historical initialization) or lie in (0, 1)"
+                )
+            # The fourth decoder output is alpha_MLP. Start from a spatially
+            # and view-independent near-identity multiplier instead of a
+            # random field centered around sigmoid(0)=0.5.
+            with torch.no_grad():
+                self.w3[3].zero_()
+                self.b3[3] = torch.logit(torch.tensor(
+                    opacity_initial_multiplier,
+                    dtype=self.b3.dtype,
+                    device=self.b3.device,
+                ))
+
         # added
         self.number_of_Gaussians = pcd.points.shape[0]
-        # Paper: each planar primitive carries a compact 96D local-radiance
+        # Paper: each planar primitive carries a compact local-radiance
         # descriptor z_i, decoded by the single network shared by the scene.
-        self.conditioning_variable = torch.empty(self.number_of_Gaussians, 96, dtype=torch.float32, device="cuda")
-        torch.nn.init.normal_(self.conditioning_variable, mean=0.0, std=pp.initial_conditioning_std)
+        descriptor_master = torch.randn(
+            (self.number_of_Gaussians, 96),
+            dtype=torch.float32,
+            device="cuda",
+            generator=torch_generator(self.seed, "descriptors", "cuda"),
+        )
+        self.conditioning_variable = (
+            descriptor_master[:, :self.descriptor_dim]
+            * pp.initial_conditioning_std
+        ).contiguous()
+        del descriptor_master
         # Paper: trainable primitive parameters c_const, alpha_const, kappa,
         # center mu, two tangent-plane log-scales, and rotation quaternion.
-        self.RGB = torch.tensor(np.asarray(pcd.colors)).float().cuda(); # !!! !!! !!!
+        self.RGB = torch.tensor(np.asarray(pcd.colors)).float().cuda();
         self.A = torch.logit(torch.full((self.number_of_Gaussians, 1), pp.initial_opacity, dtype=torch.float32, device="cuda"))
         self.k = torch.full((self.number_of_Gaussians, 1), pp.initial_k, dtype=torch.float32, device="cuda")
         # Store raw kappa so the renderer can enforce kappa = 1 + softplus(k).
@@ -199,8 +261,12 @@ class GaussianModel:
         
         self.m = torch.tensor(np.asarray(pcd.points)).float().cuda()
         dist2 = torch.clamp_min(distCUDA2(torch.from_numpy(np.asarray(pcd.points)).float().cuda()), 0.0000001)
-        self.s = torch.log(torch.sqrt(dist2))[...,None].repeat(1, 2)
-        self.q = torch.randn(self.number_of_Gaussians, 4, dtype=torch.float32, device="cuda")
+        initial_scales = torch.sqrt(dist2)
+        self.s = torch.log(initial_scales)[...,None].repeat(1, 2)
+        self.q = torch.randn(
+            self.number_of_Gaussians, 4, dtype=torch.float32, device="cuda",
+            generator=torch_generator(self.seed, "geometry_rotation", "cuda"),
+        )
         self.q = torch.nn.functional.normalize(self.q, dim=1)
     # ### ### ### ### ###
 
@@ -591,6 +657,17 @@ class GaussianModel:
         self.w3 = checkpoint[9]
         self.b3 = checkpoint[10]
         self.conditioning_variable = checkpoint[11]
+        self.descriptor_dim = int(self.conditioning_variable.shape[1])
+        if self.descriptor_dim not in SUPPORTED_DESCRIPTOR_DIMS:
+            raise ValueError(
+                f"Unsupported checkpoint descriptor dimension: {self.descriptor_dim}"
+            )
+        if tuple(self.w1_conditioning.shape) != (64, self.descriptor_dim):
+            raise ValueError(
+                "Checkpoint descriptor tensors disagree: expected "
+                f"w1_conditioning shape (64, {self.descriptor_dim}), got "
+                f"{tuple(self.w1_conditioning.shape)}"
+            )
         self.features = checkpoint[12]
         self.m = checkpoint[13]
         self.s = checkpoint[14]
@@ -603,3 +680,6 @@ class GaussianModel:
         
         self.optimizer.load_state_dict(checkpoint[16])
         self.training_time = checkpoint[17]
+        self.densification_birth_iteration = (
+            checkpoint[18] if len(checkpoint) > 18 else None
+        )

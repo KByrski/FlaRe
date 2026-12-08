@@ -1,20 +1,21 @@
 #!/usr/bin/env bash
 
 # Portable build for the CUDA/OptiX renderer integrated under source/renderer.
-# Set OPTIX_DIRECTORY and, if needed, CUDA_DIRECTORY, PYTHON, CUDA_ARCH, and CXX.
+# Set OPTIX_DIRECTORY and, if needed, CUDA_DIRECTORY, PYTHON, CUDA_ARCH, CXX,
+# OUTPUT_DIRECTORY (default: source/renderer/output), and EXTRA_NVCC_FLAGS
+# (e.g. -lineinfo for Nsight Compute source views).
 
 set -Eeuo pipefail
 
 PROJECT_DIRECTORY="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
 RENDERER_DIRECTORY="$PROJECT_DIRECTORY/source/renderer"
-OUTPUT_DIRECTORY="$RENDERER_DIRECTORY/output"
+OUTPUT_DIRECTORY="${OUTPUT_DIRECTORY:-$RENDERER_DIRECTORY/output}"
 
 CUDA_DIRECTORY="${CUDA_DIRECTORY:-${CUDA_HOME:-/usr/local/cuda}}"
 OPTIX_DIRECTORY="${OPTIX_DIRECTORY:?Set OPTIX_DIRECTORY to the OptiX SDK root}"
 PYTHON="${PYTHON:-python}"
 CUDA_ARCH="${CUDA_ARCH:-89}"
 CXX="${CXX:-g++}"
-RUN_SMOKE_TEST="${RUN_SMOKE_TEST:-0}"
 
 NVCC="$CUDA_DIRECTORY/bin/nvcc"
 COMPUTE="compute_$CUDA_ARCH"
@@ -33,7 +34,14 @@ TORCH_DIRECTORY="$("$PYTHON" -c 'import pathlib, torch; print(pathlib.Path(torch
 PYTHON_INCLUDE="$("$PYTHON" -c 'import sysconfig; print(sysconfig.get_path("include"))')"
 TORCH_ABI="$("$PYTHON" -c 'import torch; print(int(torch._C._GLIBCXX_USE_CXX11_ABI))')"
 
-CUDA_INCLUDE="$CUDA_DIRECTORY/include"
+if [[ -f "$CUDA_DIRECTORY/include/cuda_fp16.h" ]]; then
+    CUDA_INCLUDE="$CUDA_DIRECTORY/include"
+elif [[ -f "$CUDA_DIRECTORY/targets/x86_64-linux/include/cuda_fp16.h" ]]; then
+    CUDA_INCLUDE="$CUDA_DIRECTORY/targets/x86_64-linux/include"
+else
+    echo "Error: CUDA headers were not found under $CUDA_DIRECTORY" >&2
+    exit 1
+fi
 if [[ -d "$CUDA_DIRECTORY/lib64" ]]; then
     CUDA_LIBRARY="$CUDA_DIRECTORY/lib64"
 else
@@ -62,6 +70,8 @@ NVCC_FLAGS=(
     -I"$OPTIX_INCLUDE"
     -I"$CUDA_INCLUDE"
 )
+# shellcheck disable=SC2206
+NVCC_FLAGS+=(${EXTRA_NVCC_FLAGS:-})
 CPP_FLAGS=(
     -std=c++17
     -fPIC
@@ -78,7 +88,10 @@ echo "OptiX SDK: $OPTIX_DIRECTORY"
 echo "Python: $PYTHON"
 echo "CUDA target: $COMPUTE / $SM"
 
-"$NVCC" -std=c++17 -ptx -arch="$COMPUTE" \
+# CUDA 13 no longer accepts OptiX device intrinsics in ordinary PTX assembly
+# for Blackwell. OptiX IR is the supported input format; the renderer treats
+# this file as opaque binary data, so the historical filename can stay intact.
+"$NVCC" -std=c++17 -optix-ir -arch="$COMPUTE" \
     "$RENDERER_DIRECTORY/shaders.cu" \
     -o "$OUTPUT_DIRECTORY/shaders.cu.ptx" \
     -I"$OPTIX_INCLUDE"
@@ -135,7 +148,3 @@ done
     -Wl,-rpath,"$TORCH_LIBRARY"
 
 echo "Build completed: $OUTPUT_DIRECTORY/PYOPTIXFLARERENDERER.so"
-
-if [[ "$RUN_SMOKE_TEST" == "1" ]]; then
-    "$PYTHON" "$PROJECT_DIRECTORY/scripts/smoke_test_renderer.py"
-fi
