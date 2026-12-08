@@ -44,7 +44,7 @@ class Scene:
         self.train_cameras = {}
         self.test_cameras = {}
 
-        args.source_path = os.path.abspath(args.source_path); # added !!! !!! !!!
+        args.source_path = os.path.abspath(args.source_path);
 
         """if os.path.exists(os.path.join(args.source_path, "sparse")):
             scene_info = sceneLoadTypeCallbacks["Colmap"](args.source_path, args.images, args.eval)
@@ -62,7 +62,9 @@ class Scene:
             scene_info = sceneLoadTypeCallbacks["Blender"](
                 args.source_path,
                 args.bg_color_R, args.bg_color_G, args.bg_color_B,
-                True
+                True,
+                seed=args.seed,
+                max_gaussians=pp.max_Gaussians_per_model,
             );
         else:
             assert False, "Could not recognize scene type!"

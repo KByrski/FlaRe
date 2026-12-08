@@ -107,6 +107,23 @@ void CPyOptiXFLAREVIEWERRenderer::Forward(
 	float shadow_multiplier,
 	float Ia_R, float Ia_G, float Ia_B
 ) {
+	TORCH_CHECK(conditioning_variable.is_cuda(), "conditioning_variable must be a CUDA tensor");
+	TORCH_CHECK(conditioning_variable.is_contiguous(), "conditioning_variable must be contiguous");
+	TORCH_CHECK(conditioning_variable.scalar_type() == torch::kFloat16,
+		"conditioning_variable must use float16 in the renderer");
+	TORCH_CHECK(conditioning_variable.dim() == 2,
+		"conditioning_variable must have shape [N, descriptor_dim]");
+	const int descriptor_dim = static_cast<int>(conditioning_variable.size(1));
+	TORCH_CHECK(
+		descriptor_dim == 16 || descriptor_dim == 32 || descriptor_dim == 48 ||
+		descriptor_dim == 64 || descriptor_dim == 96,
+		"descriptor_dim must be one of 16, 32, 48, 64, or 96; got ", descriptor_dim
+	);
+	TORCH_CHECK(A1.is_cuda() && A1.is_contiguous() && A1.scalar_type() == torch::kFloat16,
+		"A1 must be a contiguous CUDA float16 tensor");
+	TORCH_CHECK(A1.dim() == 2 && A1.size(0) == 64 && A1.size(1) == 32 + descriptor_dim,
+		"A1 must have shape [64, ", 32 + descriptor_dim, "] for descriptor_dim=",
+		descriptor_dim, "; got ", A1.sizes());
 	half2 *conditioning_variable_ptr = (half2 *)conditioning_variable.data_ptr();
 	float *features_P_hit_object_ptr = (float *)features_P_hit_object.data_ptr();
 	float3 *RGB_ptr = (float3 *)RGB.data_ptr();
@@ -139,6 +156,7 @@ void CPyOptiXFLAREVIEWERRenderer::Forward(
 	renderer.Forward(
 		conditioning_variable_ptr,
 		features_P_hit_object_ptr,
+		descriptor_dim,
 		RGB_ptr,
 
 		A1_ptr,

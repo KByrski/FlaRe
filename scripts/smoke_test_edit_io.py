@@ -101,8 +101,7 @@ def main() -> int:
         "primitives": count,
         "vertices": int(vertices.numel() // 3),
         "max_roundtrip_error": max_roundtrip_error,
-        "proxy_scale_convention": "legacy_sqrt_delta_s",
-        "texture_correction_A": "todo",
+        "proxy_scale_convention": "sqrt_delta_s",
     }
     payload = json.dumps(result, indent=2) + "\n"
     if args.output:

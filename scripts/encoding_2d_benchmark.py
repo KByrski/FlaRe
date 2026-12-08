@@ -33,7 +33,7 @@ import torch
 from torch import nn
 
 
-# Paper: "LUT-Encoding" ablation (Table 3). These are the four
+# Paper: "LUT-Encoding" ablation. These are the four
 # collision-free grid resolutions used by the FlaRe representation.
 BASE_RESOLUTIONS = (16, 25, 40, 64)
 FEATURES_PER_LEVEL = 2

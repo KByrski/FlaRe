@@ -15,6 +15,43 @@ class CPyOptiXFLARERenderer {
 			int number_of_sides, float chi_square_squared_radius, int max_batch_size
 		);
 
+		void SetProfilingEnabled(bool enabled);
+		void SetLearnedOpacityEnabled(bool enabled);
+		void SetLearnedOpacityParameters(float weight, float identity_weight);
+		void SetLearnedColorWeight(float weight);
+		void SetBoundedResidualColorEnabled(bool enabled);
+		void SetUVGeometryGradientsEnabled(bool enabled);
+		void SetReuseForwardHits(bool enabled);
+		void SetDecoderGradientsEnabled(bool enabled);
+		// Editing: per-primitive appearance correction [N, 16] float32 CUDA
+		// tensor (2x2 texture matrix A + 3x3 view rotation, see
+		// flare_edit_io.vertices_to_primitives); kept alive until cleared.
+		void SetAppearanceCorrection(torch::Tensor &frames);
+		void ClearAppearanceCorrection();
+		// Editing: per-primitive piecewise-affine map [N, 32] float32 CUDA tensor
+		// (flare_edit_io.vertices_to_primitives(..., piecewise=True)).
+		void SetPiecewiseCorrection(torch::Tensor &wedges);
+		void ClearPiecewiseCorrection();
+		pybind11::dict GetProfilingStats() const;
+		// The next backward call accumulates weighted compositing mass and
+		// weighted pixel error per Gaussian. It is opt-in for densification runs.
+		void SetErrorAccumulationBuffers(
+			torch::Tensor &pixel_error,
+			torch::Tensor &error_score,
+			torch::Tensor &visibility_score,
+			float path_weight
+		);
+		// The next backward call accumulates the center gradient expressed in
+		// one-pixel camera-screen coordinates, separated by camera.
+		void SetProjectedGradientBuffers(
+			torch::Tensor &screen_R,
+			torch::Tensor &screen_D,
+			torch::Tensor &camera_F,
+			torch::Tensor &camera_indices,
+			torch::Tensor &projected_gradient,
+			float path_weight
+		);
+
 		void SetGeometry(torch::Tensor &m, torch::Tensor &s, torch::Tensor &q, torch::Tensor &opacity, torch::Tensor &kappa);
 
 		// For testing model changes during development
@@ -158,7 +195,7 @@ class CPyOptiXFLARERenderer {
 		);
 
 		void Forward_training(
-			torch::Tensor &conditioning_variable,
+			torch::Tensor &conditioning_projection,
 			torch::Tensor &features_P_hit_object,
 
 			torch::Tensor &A1,
@@ -274,7 +311,7 @@ class CPyOptiXFLARERenderer {
 		);
 
 		void Backward(
-			torch::Tensor &conditioning_variable,
+			torch::Tensor &conditioning_projection,
 			torch::Tensor &features_P_hit_object,
 
 			torch::Tensor &A1,
@@ -306,7 +343,7 @@ class CPyOptiXFLARERenderer {
 			torch::Tensor &dL_db2,
 			torch::Tensor &dL_dw1,
 			torch::Tensor &dL_db1,
-			torch::Tensor &dL_d_conditioning,
+			torch::Tensor &dL_d_conditioning_projection,
 			torch::Tensor &dL_d_deatures,
 			torch::Tensor &dL_dm,
 			torch::Tensor &dL_ds,
@@ -328,4 +365,18 @@ class CPyOptiXFLARERenderer {
 
 	private:
 		CPyOptiXFLARERenderer_CUDA renderer;
+		torch::Tensor appearance_frames;
+		torch::Tensor piecewise_wedges;
+		bool error_accumulation_enabled = false;
+		torch::Tensor error_pixel_buffer;
+		torch::Tensor error_score_buffer;
+		torch::Tensor visibility_score_buffer;
+		float error_path_weight = 1.0f;
+		bool projected_gradient_enabled = false;
+		torch::Tensor projected_screen_R;
+		torch::Tensor projected_screen_D;
+		torch::Tensor projected_camera_F;
+		torch::Tensor projected_camera_indices;
+		torch::Tensor projected_gradient_buffer;
+		float projected_gradient_path_weight = 1.0f;
 };

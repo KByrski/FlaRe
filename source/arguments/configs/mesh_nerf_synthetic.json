@@ -1,0 +1,14 @@
+{
+    "early_stopping_patience": 0,
+    "camera_exposure_enabled": false,
+    "opaque_random_background": false,
+    "random_background": true,
+    "bg_color_R": 1.0,
+    "bg_color_G": 1.0,
+    "bg_color_B": 1.0,
+    "decoder_freeze_iter": -1,
+    "reg_depth_lambda": 1.0,
+    "reg_depth_start_iter": 3000,
+    "reg_normal_lambda": 0.05,
+    "uv_geometry_gradient": true
+}

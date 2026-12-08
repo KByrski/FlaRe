@@ -1,3 +1,5 @@
+/data
+/output
 /build_mine.sh
 /build_renderer_rtx4090.sbatch
 /slurm_logs/

@@ -7,6 +7,8 @@ from pathlib import Path
 
 import torch
 
+from utils.descriptor_utils import SUPPORTED_DESCRIPTOR_DIMS
+
 
 MODEL_TENSOR_NAMES = (
     "RGB",
@@ -32,13 +34,14 @@ LEGACY_MODEL_TENSOR_NAMES = MODEL_TENSOR_NAMES[1:]
 def checkpoint_tensor_names(checkpoint: tuple[object, ...] | list[object]) -> tuple[str, ...]:
     """Return tensor names for a supported historical tuple schema."""
     length = len(checkpoint)
-    if length == 18:
+    if length in (18, 19):
         return MODEL_TENSOR_NAMES
     if length == 17:
         return LEGACY_MODEL_TENSOR_NAMES
     raise ValueError(
         f"Unsupported FlaRe checkpoint with {length} entries; expected "
-        "17 (FlaRe-only) or 18 (RGB+FlaRe)"
+        "17 (legacy FlaRe-only), 18 (RGB+FlaRe), or 19 "
+        "(RGB+FlaRe with densification lineage)"
     )
 
 
@@ -69,8 +72,25 @@ def model_from_checkpoint(
             )
         model[name] = value.detach().to(device).contiguous()
 
+    descriptor_dim = int(model["conditioning_variable"].shape[1])
+    if descriptor_dim not in SUPPORTED_DESCRIPTOR_DIMS:
+        raise ValueError(
+            "Unsupported radiance descriptor dimension in checkpoint: "
+            f"{descriptor_dim}"
+        )
+    if tuple(model["w1_conditioning"].shape) != (64, descriptor_dim):
+        raise ValueError(
+            "Checkpoint descriptor tensors disagree: conditioning_variable "
+            f"uses dimension {descriptor_dim}, but w1_conditioning has shape "
+            f"{tuple(model['w1_conditioning'].shape)}"
+        )
+    model["descriptor_dim"] = descriptor_dim
+    model["checkpoint_schema_entries"] = len(checkpoint)
+
     try:
-        model["training_time_seconds"] = float(checkpoint[-1])
+        # Model tensors are followed by optimizer state and training time.
+        # A 19th entry optionally stores densification lineage.
+        model["training_time_seconds"] = float(checkpoint[len(names) + 1])
     except (TypeError, ValueError) as error:
         raise ValueError(
             "The final checkpoint entry must contain training time in seconds"

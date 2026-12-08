@@ -13,8 +13,12 @@ from evaluate import flare_renderer, load_model, load_test_cameras, render_one, 
 from flare_edit_io import (
     deform_vertices,
     read_edit_ply,
+    torn_primitives,
     vertices_to_primitives,
 )
+from utils.descriptor_utils import pack_renderer_inputs
+
+HIDDEN_OPACITY_LOGIT = -30.0  # sigmoid ~ 1e-13: the renderer's opacity scale (and proxy) collapses to zero
 
 
 # Procedural edit defaults. These can also be overridden from the command line.
@@ -66,11 +70,12 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--mode", choices=("base", "FlaRe"), default="FlaRe")
     parser.add_argument(
         "--deform",
-        choices=("sin", "sin2", "none"),
+        choices=("sin", "sin2", "twist", "stretch", "bend", "none"),
         default=DEFAULT_DEFORMATION,
         help=(
-            "Procedural edit: sin uses rotated X; sin2 uses rotated X and Y "
-            "(default: sin)"
+            "Procedural edit: sin uses rotated X; sin2 uses rotated X and Y; "
+            "twist/bend rotate about Z/Y by amplitude degrees per unit of Z/X; "
+            "stretch scales X by 1 + amplitude (default: sin)"
         ),
     )
     parser.add_argument(
@@ -120,7 +125,82 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--bg_color_B", type=float, default=0.0)
     parser.add_argument("--number_of_sides", type=int, default=8)
     parser.add_argument("--ray_termination_T_threshold_inference", type=float, default=0.01)
+    parser.add_argument(
+        "--appearance_correction",
+        choices=("full", "texture", "view", "none", "piecewise", "piecewise_full"),
+        default="full",
+        help=(
+            "Per-primitive appearance correction after the refit (paper, mesh "
+            "modification): 'texture' maps the refitted frame back to the original "
+            "texture coordinates (matrix A, needed under shear), 'view' restores the "
+            "view direction of the original frame (rotated parts keep their learned "
+            "view-dependent appearance), 'full' both (default), 'none' neither "
+            "(the behaviour before the correction existed); 'piecewise' maps every "
+            "hit piecewise-affinely to the primitive's original coordinates for the "
+            "texture and the footprint (non-affine edits inside one primitive), "
+            "'piecewise_full' adds the view restoration"
+        ),
+    )
+    parser.add_argument(
+        "--drop_torn",
+        type=float,
+        nargs="?",
+        const=0.0,
+        default=None,
+        metavar="MIN_WEDGE_RATIO",
+        help=(
+            "Hide primitives whose edited proxy polygon is no longer star-shaped around its "
+            "centroid (folded over itself or partly collapsed by the edit; see "
+            "flare_edit_io.torn_primitives). Without a value: torn = some wedge has a "
+            "non-positive area; with a value r: some wedge area <= r x the mean"
+        ),
+    )
     return parser.parse_args()
+
+
+def fit_edit(vertices, model, reference_q, mode: str):
+    """Refit edited polygons; returns m, log-scales, q, appearance frames and the wedges (or None)."""
+    fitted = vertices_to_primitives(
+        vertices, model["A"], model["k"], model["s"], model["q"],
+        reference_q=reference_q, return_appearance=True, piecewise=mode.startswith("piecewise"),
+    )
+    return fitted if len(fitted) == 5 else (*fitted, None)
+
+
+def apply_appearance_correction(renderer, frames: torch.Tensor, mode: str, wedges: torch.Tensor | None = None) -> None:
+    """Pass the fitted correction to the renderer, masking the parts the mode disables."""
+    if mode.startswith("piecewise"):
+        if wedges is None:
+            raise ValueError("piecewise modes need the wedges of vertices_to_primitives(..., piecewise=True)")
+        renderer.SetPiecewiseCorrection(wedges)
+        mode = "view" if mode == "piecewise_full" else "none"
+    else:
+        renderer.ClearPiecewiseCorrection()
+    if mode == "none":
+        renderer.ClearAppearanceCorrection()
+        return
+    frames = frames.clone()
+    if mode == "view":  # A = I
+        frames[:, 0:4] = torch.tensor([1.0, 0.0, 0.0, 1.0], dtype=frames.dtype, device=frames.device)
+    elif mode == "texture":  # R = I
+        frames[:, 4:16] = 0.0
+        frames[:, 4] = frames[:, 9] = frames[:, 14] = 1.0
+    renderer.SetAppearanceCorrection(frames.contiguous())
+
+
+def hide_primitives(model, opacity_logits: torch.Tensor, rgba: torch.Tensor, mask: torch.Tensor | None) -> None:
+    """Set model["A"] / model["RGBA"] to the unedited opacities with the masked primitives made invisible.
+
+    Fit the edit (fit_edit) with the unedited opacity logits: they set the proxy radius factor.
+    """
+    if mask is None or not bool(mask.any()):
+        model["A"], model["RGBA"] = opacity_logits, rgba
+        return
+    hidden_a = opacity_logits.clone()
+    hidden_a[mask] = HIDDEN_OPACITY_LOGIT
+    hidden_rgba = rgba.clone()
+    hidden_rgba[mask, 3] = HIDDEN_OPACITY_LOGIT
+    model["A"], model["RGBA"] = hidden_a, hidden_rgba.contiguous()
 
 
 def main() -> int:
@@ -249,6 +329,7 @@ def main() -> int:
     used_views = [views[index] for index in sorted(used_camera_indices)]
     model = load_model(args.checkpoint.resolve(), device)
     count = int(model["m"].shape[0])
+    reference_q = model["q"].clone()  # frames before the edit, for the view-direction restoration
     if args.mode == "base" and "RGB" not in model:
         raise ValueError(
             "This is a 17-entry FlaRe-only checkpoint without base RGB; "
@@ -266,9 +347,17 @@ def main() -> int:
             flush=True,
         )
     model["RGBA"] = torch.cat((rgb, model["A"]), 1).contiguous()
-    model["w1_fp16"] = torch.cat((model["w1_uv"], model["w1_v"], model["w1_conditioning"]), 1).half().contiguous()
+    (
+        model["conditioning_variable_fp16"],
+        model["w1_fp16"],
+    ) = pack_renderer_inputs(
+        model["conditioning_variable"],
+        model["w1_uv"],
+        model["w1_v"],
+        model["w1_conditioning"],
+    )
     model["w2_fp16"], model["w3_fp16"] = model["w2"].half().contiguous(), model["w3"].half().contiguous()
-    model["conditioning_variable_fp16"] = model["conditioning_variable"].half().contiguous()
+    base_opacity_logits, base_rgba = model["A"], model["RGBA"]
 
     # evaluate.py has already loaded the current renderer extension.
     max_pixel_count = max(
@@ -302,10 +391,14 @@ def main() -> int:
             rotation_z_degrees=args.deform_rotation_z,
             phase_shift_degrees=phase_shift_degrees,
         )
-        model["m"], model["s"], model["q"] = vertices_to_primitives(
-            vertices, model["A"], model["k"], model["s"], model["q"]
+        model["A"], model["RGBA"] = base_opacity_logits, base_rgba
+        model["m"], model["s"], model["q"], frames, wedges = fit_edit(
+            vertices, model, reference_q, args.appearance_correction
         )
+        torn = None if args.drop_torn is None else torn_primitives(vertices, model["q"], args.drop_torn)
+        hide_primitives(model, base_opacity_logits, base_rgba, torn)
         renderer.SetGeometry(model["m"], torch.exp(model["s"]), model["q"], torch.sigmoid(model["A"]), 1.0 + torch.nn.functional.softplus(model["k"]))
+        apply_appearance_correction(renderer, frames, args.appearance_correction, wedges)
         image, elapsed, _, _ = render_one(args.mode, renderer, view, model, args, device)
         destination = args.output_dir / f"{index:06d}.png"
         save_render(image, destination)

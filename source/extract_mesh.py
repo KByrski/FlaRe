@@ -48,6 +48,7 @@ from utils.depth_utils import (
     median_hits_to_depth_and_normal,
     ray_parameters_to_depth_and_normal,
 )
+from utils.descriptor_utils import pack_renderer_inputs
 
 
 class MeshCamera(NamedTuple):
@@ -212,14 +213,17 @@ def load_model(
         # multiplies decoder RGB by RGBA.rgb, so ones reproduce the old renderer.
         rgb_for_abi = torch.ones((model["A"].shape[0], 3), device=device)
     model["RGBA"] = torch.cat((rgb_for_abi, model["A"]), dim=1).contiguous()
-    model["w1_fp16"] = torch.cat(
-        (model["w1_uv"], model["w1_v"], model["w1_conditioning"]), dim=1
-    ).to(torch.float16).contiguous()
+    (
+        model["conditioning_variable_fp16"],
+        model["w1_fp16"],
+    ) = pack_renderer_inputs(
+        model["conditioning_variable"],
+        model["w1_uv"],
+        model["w1_v"],
+        model["w1_conditioning"],
+    )
     model["w2_fp16"] = model["w2"].to(torch.float16).contiguous()
     model["w3_fp16"] = model["w3"].to(torch.float16).contiguous()
-    model["conditioning_variable_fp16"] = model["conditioning_variable"].to(
-        torch.float16
-    ).contiguous()
     gc.collect()
     return model, iteration, training_time
 

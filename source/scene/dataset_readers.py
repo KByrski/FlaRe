@@ -22,6 +22,7 @@ from pathlib import Path
 from plyfile import PlyData, PlyElement
 from utils.sh_utils import SH2RGB
 from scene.gaussian_model import BasicPointCloud
+from utils.random_utils import numpy_generator
 
 class CameraInfo(NamedTuple):
     uid: int
@@ -227,7 +228,9 @@ def readNerfSyntheticInfo(
     path,
     bg_color_R, bg_color_G, bg_color_B,
     eval,
-    extension=".png"
+    extension=".png",
+    seed=0,
+    max_gaussians=-1,
 ):
     print("Reading Training Transforms")
     train_cam_infos = readCamerasFromTransforms(path, "transforms_train.json", bg_color_R, bg_color_G, bg_color_B, extension)
@@ -244,11 +247,14 @@ def readNerfSyntheticInfo(
     if True: #not os.path.exists(ply_path):
         # Since this data set has no colmap data, we start with random points
         num_pts = 100_000
+        if max_gaussians > 0:
+            num_pts = min(num_pts, int(max_gaussians))
         print(f"Generating random point cloud ({num_pts})...")
         
         # We create random points inside the bounds of the synthetic Blender scenes
-        xyz = np.random.random((num_pts, 3)) * 2.6 - 1.3
-        shs = np.random.random((num_pts, 3)) / 255.0
+        dataset_rng = numpy_generator(seed, "dataset")
+        xyz = dataset_rng.random((num_pts, 3)) * 2.6 - 1.3
+        shs = dataset_rng.random((num_pts, 3)) / 255.0
         pcd = BasicPointCloud(points=xyz, colors=SH2RGB(shs), normals=np.zeros((num_pts, 3)))
 
         #storePly(ply_path, xyz, SH2RGB(shs) * 255)
