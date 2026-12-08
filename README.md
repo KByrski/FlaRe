@@ -1,3 +1,4 @@
+<!-- PUBLIC-HEADER-START -->
 <div align="center">
 
 <img src="assets/flare_logo.gif" width="55%" alt="FlaRe"/>
@@ -31,495 +32,335 @@ Dawid Baran,<br>
 </div>
 
 <p align="center">
-  <img src="assets/teaser.png" width="100%" alt="FlaRe teaser: reconstruction, editing, style transfer, mesh extraction, and ray tracing"/>
+  <img src="assets/teaser.jpg" width="100%" alt="FlaRe: novel-view synthesis, normals, depth, embeddings, mesh, geometry editing, stylization and ray tracing"/>
 </p>
 
-<p align="center">
-  <img src="assets/edit_animation.gif" width="33.333%" alt="Primitive-level geometry editing"/><img src="assets/style_transfer.gif" width="33.333%" alt="Image-guided appearance style transfer"/><img src="assets/raytracing.gif" width="33.333%" alt="Recursive ray tracing with inserted glass objects"/>
-</p>
+<!-- PUBLIC-HEADER-END -->
 
 ## Overview
 
 FlaRe represents a scene with floating planar generalized Gaussian primitives.
-Each primitive stores a compact descriptor of a local radiance field, while a
-lightweight auto-decoder shared by the scene maps the descriptor, local surface
-coordinates, and viewing direction to color and opacity.
+Each primitive stores an explicit color and opacity and a compact descriptor
+`z_i` of a local radiance field. A lightweight auto-decoder shared by the scene
+maps the descriptor, the LUT-encoded local surface coordinates `(u, v)` and the
+viewing direction to a bounded multiplicative color modulation. The explicit
+representation is directly ray-queryable through OptiX, so the same scene
+supports neural rendering, mesh extraction, geometric editing, stylization and
+recursive ray tracing without conversion to another representation.
 
-The explicit representation is directly ray-queryable through OptiX. The same
-scene model supports neural rendering and conventional ray-based graphics
-operations without conversion to a separate representation.
+<p align="center">
+  <img src="assets/method.jpg" width="100%" alt="FlaRe overview"/>
+</p>
+
+Rays intersect primitive proxies to obtain local coordinates `(u, v)`. Their
+LUT encoding, the encoded viewing direction and the per-primitive descriptor
+enter a shared MLP, which predicts a modulation of the primitive's base color.
+Opacity is computed with the generalized Gaussian kernel, and samples are
+composited front to back.
 
 ## Repository layout
 
 ```text
 .
 ├── build.sh                         # CUDA/OptiX renderer build
-├── environment.yml                 # Reproducible Conda environment
-├── requirements.txt                # Exact Python package versions
+├── build_viewer.sh                  # Optional ray-tracing viewer build (VIEWER.md)
+├── environment.yml / requirements.txt
 ├── scripts/
-│   ├── smoke_test_renderer.py       # Native renderer smoke test
-│   ├── calculate_model_size.py      # Inference-model size
-│   ├── encoding_2d_benchmark.py     # LUT-Encoding ablation
-│   ├── run_mipnerf360.sh            # Mip-NeRF360 benchmark
-│   ├── run_deep_blending.sh         # Deep Blending benchmark
-│   └── run_tandt.sh                 # Tanks and Temples benchmark
+│   ├── run_mipnerf360.sh            # Novel-view synthesis benchmarks
+│   ├── run_tandt.sh
+│   ├── run_deep_blending.sh
+│   ├── run_ablation.sh              # Ablation of the local radiance function
+│   ├── encoding_2d_benchmark.py     # Controlled 2D LUT-Encoding experiment
+│   ├── calculate_model_size.py      # Inference-model size of a checkpoint
+│   ├── mesh_benchmark/              # Mesh evaluation on NeRF Synthetic
+│   └── style_benchmark/             # Stylization benchmark (CLIPGaussian protocol)
 └── source/
     ├── train.py                     # Training
-    ├── evaluate.py                  # Best-checkpoint evaluation
-    ├── extract_mesh.py              # Depth/normal rendering and TSDF fusion
-    ├── render_style.py              # CLIP/VGG appearance stylization
-    ├── style_transfer.py            # Style objectives and optimization
+    ├── evaluate.py                  # PSNR / SSIM / LPIPS / FPS evaluation
+    ├── extract_mesh.py              # Depth rendering and TSDF fusion
+    ├── export_edit_ply.py           # Primitive export for editing
+    ├── render_edit_animation.py     # Rendering of edited primitives
+    ├── render_style.py              # Image/text-guided stylization
+    ├── viewer.py                    # Optional ray-tracing viewer
+    ├── arguments/                   # Options (defaults = paper NVS setting) and presets
     ├── scene/                       # Scene loading and FlaRe parameters
-    └── renderer/                    # CUDA/OptiX implementation
+    ├── renderer/                    # CUDA/OptiX training and inference renderer
+    └── viewer_renderer/             # CUDA/OptiX ray tracer of the viewer
 ```
 
 ## Installation
 
-### Requirements
-
-The reference environment uses:
-
-- Linux x86-64;
-- NVIDIA driver 610.43.02 (CUDA 12.4 requires at least 550.54.15 on Linux);
-- Python 3.11.6;
-- PyTorch 2.6.0 with CUDA 12.4;
-- CUDA Toolkit 12.4.1 (`nvcc` 12.4.131);
-- NVIDIA OptiX SDK 8.0.0;
-- a C++17 compiler (tested with GCC 13.3.0);
-- an NVIDIA GPU supported by OptiX.
-
-An RTX GPU is recommended for hardware-accelerated ray tracing. The default
-build target is compute capability 8.9, matching an RTX 4090. Set `CUDA_ARCH`
-when building for a different GPU.
-
-> **Not tested on Blackwell GPUs.** Blackwell support is planned.
-
-CUDA 12.4 Update 1 requires a sufficiently recent NVIDIA driver. See the
-[CUDA 12.4 release notes](https://docs.nvidia.com/cuda/archive/12.4.1/cuda-toolkit-release-notes/index.html)
-for the official compatibility table.
-
-### Create the environment
-
-Run the following commands from the repository root:
+The reference environment uses Linux x86-64, Python 3.11.6, PyTorch 2.7.1 with
+CUDA 12.8, the CUDA Toolkit 12.8.1, NVIDIA OptiX SDK 8.0.0, a C++17 compiler
+(tested with GCC 13.3.0) and an NVIDIA GPU supported by OptiX (an RTX GPU is
+recommended for hardware-accelerated ray tracing).
 
 ```bash
 conda env create -f environment.yml
 conda activate flare
+CUDA_HOME="$CONDA_PREFIX" TORCH_CUDA_ARCH_LIST=8.9 \
+    pip install --no-build-isolation ./source/submodules/simple-knn
 ```
 
-The environment installs the exact Python versions listed in
-[`requirements.txt`](requirements.txt) and the CUDA 12.4.1 development
-toolchain required to compile the native extensions.
+Densification uses an auxiliary [gsplat](https://github.com/nerfstudio-project/gsplat)
+rasterization pass. gsplat compiles its CUDA kernels on first use, which can
+take several minutes; set `MAX_JOBS` to bound the number of compiler processes.
 
-Build and install the local `simple-knn` CUDA extension:
-
-```bash
-CUDA_HOME="$CONDA_PREFIX" \
-TORCH_CUDA_ARCH_LIST=8.9 \
-pip install --no-build-isolation ./source/submodules/simple-knn
-```
-
-Set `TORCH_CUDA_ARCH_LIST` to the compute capability of the target GPU when
-building for a supported architecture other than the RTX 4090.
-
-### Install OptiX
-
-Download **NVIDIA OptiX SDK 8.0.0** for Linux from the
-[NVIDIA OptiX legacy downloads](https://developer.nvidia.com/designworks/optix/downloads/legacy).
-The download requires a free NVIDIA Developer Program account.
-
-Extract the SDK outside the repository and point `OPTIX_DIRECTORY` to the
-directory containing `include/optix.h`:
+Download **NVIDIA OptiX SDK 8.0.0** from the
+[OptiX legacy downloads](https://developer.nvidia.com/designworks/optix/downloads/legacy)
+and build the renderer:
 
 ```bash
 export OPTIX_DIRECTORY=/path/to/NVIDIA-OptiX-SDK-8.0.0-linux64-x86_64
-test -f "$OPTIX_DIRECTORY/include/optix.h"
+CUDA_DIRECTORY="$CONDA_PREFIX" CUDA_ARCH=89 ./build.sh
 ```
 
-OptiX supplies headers and device-side support; it is not installed through
-Conda or pip.
-
-### Build the renderer
-
-Build the PyTorch/OptiX extension from the repository root:
-
-```bash
-CUDA_DIRECTORY="$CONDA_PREFIX" \
-OPTIX_DIRECTORY="$OPTIX_DIRECTORY" \
-CUDA_ARCH=89 \
-./build.sh
-```
-
-Common architecture values are:
-
-| GPU example | `CUDA_ARCH` |
-|---|---:|
-| A100 | `80` |
-| RTX 3090 / A6000 | `86` |
-| RTX 4090 | `89` |
-
-The build produces:
-
-```text
-source/renderer/output/PYOPTIXFLARERENDERER.so
-source/renderer/output/shaders.cu.ptx
-```
-
-On an RTX 4090, the build and renderer smoke test can be combined:
-
-```bash
-CUDA_DIRECTORY="$CONDA_PREFIX" \
-OPTIX_DIRECTORY="$OPTIX_DIRECTORY" \
-CUDA_ARCH=89 \
-RUN_SMOKE_TEST=1 \
-./build.sh
-```
-
-The standalone equivalent is:
-
-```bash
-python scripts/smoke_test_renderer.py
-```
+`CUDA_ARCH` and `TORCH_CUDA_ARCH_LIST` select the GPU architecture: for
+example `86` / `8.6` for an RTX 3090 and `89` / `8.9` for an RTX 4090. The
+build writes `source/renderer/output/PYOPTIXFLARERENDERER.so` and
+`shaders.cu.ptx` (OptiX IR, loaded as opaque binary data).
 
 ## Data
 
-Training accepts either:
-
-- a COLMAP scene containing `sparse/` and `images/`; or
-- a Blender-format scene containing `transforms_train.json`.
-
-The paper benchmarks use
-[Mip-NeRF360](https://jonbarron.info/mipnerf360/) and the Tanks and Temples /
+Training accepts a COLMAP scene (`sparse/` and `images/`) or a Blender-format
+scene (`transforms_train.json`). The paper uses
+[Mip-NeRF 360](https://jonbarron.info/mipnerf360/), the Tanks and Temples and
 Deep Blending scenes distributed with
-[3D Gaussian Splatting](https://repo-sam.inria.fr/fungraph/3d-gaussian-splatting/datasets/input/tandt_db.zip).
+[3D Gaussian Splatting](https://repo-sam.inria.fr/fungraph/3d-gaussian-splatting/datasets/input/tandt_db.zip),
+and NeRF Synthetic.
 
 ## Training
 
-Run training from the repository root:
-
 ```bash
-python source/train.py \
-    --source_path /path/to/scene \
-    --resolution 2
+python source/train.py --source_path /path/to/scene --images images_4
 ```
 
-This command uses all default optimization parameters. New runs are written to
-the next available numeric directory:
+The defaults in [`source/arguments/__init__.py`](source/arguments/__init__.py)
+are the configuration used for novel-view synthesis in the paper:
 
-```text
-output/<run-id>/
-├── checkpoints/
-│   ├── best.checkpoint
-│   ├── last.checkpoint
-│   └── checkpoint_metadata.json
-├── renders/
-└── stats/
-```
+- 30k iterations; batches of `width x height` rays drawn at random from all
+  training cameras; test PSNR every 1000 iterations;
+- 48-dimensional descriptors; view encoding with frequencies π and 2π;
+- the color modulation is blended from one to the decoder prediction between
+  iterations 500 and 2000, and the shared LUT and decoder are frozen after
+  iteration 3000 (the descriptors and primitives keep training);
+- gradients through the LUT's input coordinates `(u, v)` do not reach the
+  geometry (`--uv_geometry_gradient` enables them);
+- per-camera exposure compensation, a random gray background with probability
+  0.5, depth distortion `1e-4` and the scale regularizer `L_s`;
+- densification every 100 iterations from 500 to 20k, with candidates selected
+  by the screen-space positional gradient of an auxiliary gsplat pass; small
+  candidates are cloned and large ones split along their longer axis, low
+  opacity primitives are pruned, and `--max_Gaussians_per_model` caps the
+  primitive count (3M by default).
 
-Training keeps rolling `best` and `last` checkpoints rather than every
-iteration. Once the full FlaRe model becomes active, `best.checkpoint` is
-selected using test-set FlaRe PSNR. At the end of training, the best checkpoint
-is rendered automatically.
+Every option can be overridden on the command line (`--help` lists them).
+Presets in [`source/arguments/configs/`](source/arguments/configs) list only
+the options that differ from the defaults and are selected with `--config`:
 
-Use `--help` after building the renderer to list all parameters:
+| Preset | Used for |
+|---|---|
+| `mesh_nerf_synthetic` | Mesh extraction on NeRF Synthetic |
+| `mesh_mipnerf360` | Mesh extraction on real scenes (Garden) |
+| `style_nerf_synthetic` | Base models of the stylization benchmark (NeRF Synthetic) |
+| `style_mipnerf360` | Base models of the stylization benchmark (Mip-NeRF 360) |
 
-```bash
-python source/train.py --help
-```
-
-### Geometry-aware training
-
-Meaningful TSDF reconstruction requires a checkpoint trained with the 2DGS
-depth-distortion and normal-consistency regularizers. Use the following configuration for depth, normal, and mesh extraction:
-
-```bash
-python source/train.py \
-    --source_path /path/to/scene \
-    --resolution 2 \
-    --reg_depth_lambda 0.001 \
-    --reg_depth_start_iter 3000 \
-    --reg_normal_lambda 0.05 \
-    --reg_normal_start_iter 7000 \
-    --reg_normal_ramp_iters 3000 \
-    --reg_normal_depth_edge_threshold 0.02
-```
-
-The normal term needs neighboring pixels, so training samples one complete
-camera raster per step and randomizes camera order between epochs. Normal
-regularization is disabled by default (`--reg_normal_lambda 0`).
-
-### Depth, normals, and TSDF mesh
-
-Render expected depth and both 2DGS normal products from the training cameras,
-then fuse the RGB-D views into an Open3D TSDF volume:
-
-```bash
-python source/extract_mesh.py \
-    --scene_path /path/to/scene \
-    --checkpoint output/<run-id>/checkpoints/best.checkpoint \
-    --renderer flare \
-    --depth_mode expected \
-    --resolution 2 \
-    --save_renders
-```
-
-The output contains the raw and component-filtered meshes, `mesh_metadata.json`,
-and per-view RGB, alpha, floating-point depth, visualized depth,
-`rend_normal`, and `surf_normal` images. `rend_normal` is the alpha-composited
-primitive normal; `surf_normal` is reconstructed from neighboring expected-depth
-points and is the target used by the 2DGS normal-consistency loss.
+Command-line flags take precedence over the preset. Each run is written to the
+next free directory `output/<run-id>/` (`checkpoints/`, `renders/`, `stats/`).
+Training keeps a rolling `last.checkpoint` and the `best.checkpoint` by test
+PSNR, and stops early after three evaluations without improvement
+(`--early_stopping_patience 0` disables it). At the end the test views of the
+best checkpoint are rendered.
 
 ## Evaluation
-
-Evaluate the best checkpoint and calculate PSNR, SSIM, and LPIPS:
 
 ```bash
 python source/evaluate.py \
     --scene_path /path/to/scene \
     --model_path output/<run-id> \
-    --resolution 2
+    --images images_4
 ```
 
-`evaluate.py` reads `checkpoint_metadata.json`, selects `best.checkpoint`, and
-renders both the base and FlaRe models. Results are stored in:
+`evaluate.py` renders the test views of `best.checkpoint`
+(`--checkpoint_role last` selects the last one) and writes PSNR, SSIM, LPIPS
+and FPS to `output/<run-id>/stats/evaluation.json`. Measure FPS on an otherwise
+idle GPU.
 
-```text
-output/<run-id>/stats/evaluation.json
-output/<run-id>/renders/evaluation_<iteration>/
-```
+## Reproducing the paper
 
-The evaluation resolution must match the resolution used for training. The
-first LPIPS evaluation may download pretrained VGG-16 weights through
-`torchvision`.
+### Novel-view synthesis
 
-## Geometry editing
-
-Train a geometry-aware model, for example on the Mip-NeRF360 Garden scene:
+The launchers train each scene with the default configuration and evaluate it.
+Mip-NeRF 360 uses the downsampled images shipped with the dataset, as the
+compared methods do (`images_4` outdoors, `images_2` indoors, read at
+`--resolution 1`):
 
 ```bash
-python source/train.py \
-    --source_path /path/to/mipnerf360/garden \
-    --resolution 4 \
-    --config garden_editing
+PYTHON_BIN=$(which python) MIPNERF360_ROOT=/path/to/360_v2 ./scripts/run_mipnerf360.sh
+PYTHON_BIN=$(which python) TANDT_ROOT=/path/to/tandt ./scripts/run_tandt.sh
+PYTHON_BIN=$(which python) DEEP_BLENDING_ROOT=/path/to/db ./scripts/run_deep_blending.sh
 ```
 
-FlaRe primitives can be exported as editable octagonal faces and fitted back
-after an edit or animation in Blender. Export the trained model from the
-repository root:
+`MIPNERF360_SCENES` selects a subset of scenes, which also splits the
+benchmark across GPUs with `CUDA_VISIBLE_DEVICES`. The launchers can run
+concurrently in one checkout; do not start `source/train.py` by hand while they
+run, because it allocates its run ID from the shared `output/` directory.
+
+### Ablation and primitive reduction
+
+`scripts/run_ablation.sh` trains Garden and Bonsai with one component of the
+local radiance function removed. The full model is the `run_mipnerf360.sh`
+result of the same scene.
+
+| Variant | Removes | Flags |
+|---|---|---|
+| `no_decoder` | the decoder (`c = c_const`) | color blend never starts |
+| `no_descriptor` | the descriptors (`z_i = 0`) | `--initial_conditioning_std 0 --lr_conditioning 0 --lr_conditioning_final 0` |
+| `no_uv` | the local coordinates `(u, v)` | `--no-uv_encoding_enabled` |
+| `no_view` | the viewing direction | `--view_encoding_max_level -1` |
+| `gaussian_kernel` | the generalized kernel (`κ ≈ 1`) | `--initial_k 1.0001 --lr_k 0 --lr_k_final 0` |
+
+```bash
+PYTHON_BIN=$(which python) MIPNERF360_ROOT=/path/to/360_v2 ./scripts/run_ablation.sh
+# restricted rows: 10% of the full model's final primitive count
+ABLATION_SCENES=garden ABLATION_VARIANTS="full no_uv" \
+ABLATION_EXTRA_ARGS="--max_Gaussians_per_model <N>" ./scripts/run_ablation.sh
+```
+
+The primitive-reduction experiments train with the default configuration and a
+hard cap `--max_Gaussians_per_model <N>` on the primitive count. For synthetic
+scenes the cap also limits the initial random point cloud.
+
+### Mesh extraction
+
+Like 2DGS, FlaRe uses a separate geometry configuration for meshing: depth
+distortion `1.0` from iteration 3000, normal consistency `0.05` from iteration
+7000 (with a 3000-iteration ramp) and a decoder that trains for the whole run.
+The normal term needs neighboring pixels, so these presets train on one
+complete camera per iteration.
+
+```bash
+python source/train.py --config mesh_nerf_synthetic --source_path /path/to/nerf_synthetic/lego
+python source/extract_mesh.py \
+    --scene_path /path/to/nerf_synthetic/lego \
+    --checkpoint output/<run-id>/checkpoints/last.checkpoint \
+    --renderer flare --depth_mode median --resolution 1 \
+    --bg_color_R 1 --bg_color_G 1 --bg_color_B 1 \
+    --voxel_size 0.004 --sdf_trunc 0.016 --depth_trunc 6.0 \
+    --output_dir meshes/lego
+```
+
+The evaluated mesh is the raw fused `flare_fuse.ply`. For real scenes, train
+with `--config mesh_mipnerf360` and omit the background and TSDF flags, which
+then follow the 2DGS defaults.
+
+The NeRF Synthetic evaluation is in
+[`scripts/mesh_benchmark/`](scripts/mesh_benchmark):
+
+- `export_gt_blender.py` exports world-space ground-truth meshes from the
+  original Blender scenes (run inside Blender 4.2);
+- `evaluate_mesh.py` culls the mesh to the training-view visual hull, samples
+  1M points by area, keeps the points visible from a training camera, and
+  reports accuracy, completeness, Chamfer distance, F1 and normal consistency;
+- `run_method_all.sh flare [scene ...]` trains, extracts (median-depth TSDF of
+  the last checkpoint) and evaluates every scene.
+
+Paths are read from the environment (`NERF_SYNTHETIC`, `MESH_BENCH_ROOT`,
+`FLARE_PYTHON`, `CONDA_SH`; defaults in `env.sh`). The ground-truth meshes are
+expected in `$MESH_BENCH_ROOT/gt/<scene>.ply`. Baselines were run with their
+official code in their geometry settings and evaluated with the same
+`evaluate_mesh.py`.
+
+### Geometric editing
+
+FlaRe primitives are exported as editable octagonal faces, edited or animated
+(for example in Blender) and rendered back with the learned appearance:
 
 ```bash
 python source/export_edit_ply.py \
     --checkpoint output/<run-id>/checkpoints/best.checkpoint \
     --output edits/base.ply
-```
-
-After editing, put one or more PLY frames in a directory and render them from a
-fixed test camera:
-
-```bash
 python source/render_edit_animation.py \
     --checkpoint output/<run-id>/checkpoints/best.checkpoint \
     --ply_dir edits/frames \
     --scene_path /path/to/scene \
     --output_dir edits/renders \
-    --camera 0 \
-    --resolution 2
+    --camera 0 --resolution 1
 ```
 
-The scene path, resolution, image directory and background color must match
-training. The renderer sorts PLY filenames naturally and writes one numbered PNG
-per frame. Use `--pattern 'frame_*.ply'` to select a sequence or `--mode base`
-for the explicit RGB model.
+The scene path, resolution, image directory and background must match
+training. Each face and its eight vertices represent one primitive: do not add,
+remove, merge or reorder vertices, and keep the training scene's coordinate
+system (disable axis conversion on import and export). `--deform sin` applies a
+procedural sine displacement without an external editor (see `--help`).
 
-The same renderer can apply a procedural sine displacement without modifying
-the PLY in Blender:
+After an edit, each primitive is refitted to its deformed polygon (centroid,
+SVD tangent frame, projected extents). The renderer then corrects its
+appearance (`--appearance_correction full`, the default): a per-primitive linear
+map `A` restores the learned texture coordinates under shear, and the view
+direction is rotated back into the primitive's original frame. `--drop_torn`
+hides primitives whose deformed polygon folds over itself. Other procedural
+edits: `--deform twist|stretch|bend`.
+
+**NeuralEditor deformation benchmark.** `scripts/neuraleditor/` reproduces the
+editing table on NeRF Synthetic with NeuralEditor's cages and test cameras.
+The base models use the default configuration with the `(u, v)` gradient
+enabled (`python source/train.py --source_path <scene> --uv_geometry_gradient`);
+`run_scene.py` reads `<root>/bases/<scene>/output/1/checkpoints/best.checkpoint`.
+`prepare_deformation.py` deforms the editing proxy in Blender with NeuralEditor's
+unchanged `mesh_deform.py`; `run_scene.py --variants full_drop_lift` refits and
+renders the 90 test views (`benchmark.py`); `make_paper_tables.py --variant
+full_drop_lift` writes the table. `_lift` raises restored view directions that
+fall below the lowest training camera to its elevation
+(`--view_min_elevation auto`).
+
+### Stylization
+
+`source/render_style.py` adapts the CLIPGaussian objectives (directional CLIP
+loss on the full render and on 64 random 128-px crops, VGG-19 content loss and,
+for objects, a background term) to FlaRe. It optimizes the explicit colors, the
+shared decoder except its view-direction branch, one descriptor shift shared by
+all primitives, and the geometry with small step sizes.
 
 ```bash
-python source/render_edit_animation.py ... \
-    --deform sin \
-    --deform_amplitude 0.1 \
-    --deform_frequency 8.0 \
-    --deform_rotation_z 30 \
-    --phase_shift 90
-```
-
-`--phase_shift sweep` renders `base.ply` at phases 0 through 359. Add `--fade`
-to prepend and append amplitude transitions; `--fade_frames 60` produces 480
-frames in total. `sweep_camera` distributes the 360 sweep phases across all
-test cameras. For example, a Garden animation can be rendered with:
-
-```bash
-python source/render_edit_animation.py \
+python source/render_style.py \
+    --source_path /path/to/360_v2/garden \
     --checkpoint output/<run-id>/checkpoints/best.checkpoint \
-    --ply_dir edits/frames \
-    --scene_path /path/to/mipnerf360/garden \
-    --output_dir edits/garden_sweep \
-    --camera 0 \
-    --resolution 4 \
-    --deform sin \
-    --deform_amplitude 0.5 \
-    --deform_frequency 2.0 \
-    --phase_shift sweep \
-    --fade \
-    --fade_frames 60
-```
-
-Sweep modes require `<ply_dir>/base.ply` and load that file only once.
-
-Each face and its eight vertices represent one primitive. Do not add, remove,
-merge, subdivide or reorder vertices in Blender. The exporter includes
-`primitive_id` and `corner_id` attributes when the PLY importer/exporter keeps
-custom properties; otherwise loading falls back to vertex or face order. Keep
-geometry in the training scene's coordinate system by disabling axis conversion
-on import and export (or applying exactly inverse conversions).
-
-Run the CPU interchange smoke test with:
-
-```bash
-python scripts/smoke_test_edit_io.py
-```
-
-## Appearance-feature visualization
-
-Render the first three principal components of the learned per-Gaussian
-appearance embeddings through the scene:
-
-```bash
-python source/render_style.py \
-    --source_path /path/to/scene \
-    --checkpoint /path/to/best.checkpoint \
-    --output_path feature-renders \
-    --resolution 4 \
-    --render_pca_embeddings
-```
-
-The PCA colors replace only the final RGB assigned to each primitive. FlaRe
-opacity, geometry, visibility and front-to-back compositing are unchanged. The
-command writes the rendered test views, `pca_embedding_colors.pt`, and a metrics
-file marked `MODE: PCA embedding colors`; PSNR is intentionally not computed for
-false-color output. The `.pt` file contains both the full pre-PCA embeddings
-under `conditioning` and the projected RGB values under `colors`. Use
-`--pca_color_percentile` to control outlier clipping.
-
-A checkpoint-only diagnostic exports PCA scatter plots, the projection, basis,
-variance ratios and a CSV table without invoking CUDA:
-
-```bash
-python source/visualize_appearance_embeddings.py \
-    /path/to/best.checkpoint \
-    --output_dir appearance-pca
-```
-
-## Appearance style transfer
-
-The style-transfer driver uses CLIPGaussian-based optimization with the FlaRe
-checkpoint format and differentiable renderer. It optimizes the per-primitive
-descriptors, the shared appearance decoder, and geometry by default. The
-view-direction component remains frozen unless `--style_train_view_branch` is
-passed. Disable decoder or geometry updates with `--no_style_model_finetune` or
-`--no_style_geometry_finetune`.
-
-Image-guided stylization uses immutable renders of the loaded checkpoint as its
-content and directional-CLIP references. For example, run a Starry
-Night stylization of Garden with:
-
-```bash
-HF_HOME=/path/to/model-cache \
-TORCH_HOME=/path/to/model-cache/torch \
-python source/render_style.py \
-    --source_path /path/to/garden \
-    --checkpoint /path/to/iter_BEST.checkpoint \
     --output_path style-renders/starry_night \
     --images images_4 \
-    --style_image /path/to/starry_night.jpg \
-    --style_num_views 4
+    --style_image /path/to/starry_night.jpg      # or --style_prompt "..."
 ```
 
-This configuration was tested with the Wikimedia/Google Art Project image of
-Vincent van Gogh's *The Starry Night*.
-
-Text guidance is available through `--style_prompt`. The first run downloads
-OpenAI ViT-B/32 weights through `open_clip_torch` and ImageNet VGG-19 weights
-through `torchvision`.
-
-Optimization previews, `losses.txt`, the learned latent transform, and a
-reloadable `styled_model.checkpoint` are written to
-`<output_path>/style_optimization/`. Final styled test views and `metrics.txt`
-are written directly to `<output_path>/`.
-
-## Reproducing the paper benchmarks
-
-The benchmark launchers train scenes sequentially with default optimization
-parameters and then run the complete best-checkpoint evaluation.
-
-### Mip-NeRF360
-
-The launcher excludes `flowers` and `treehill`, uses resolution `4` for outdoor
-scenes (`bicycle`, `garden`, `stump`), and resolution `2` for indoor scenes
-(`room`, `counter`, `kitchen`, `bonsai`):
+The benchmark in [`scripts/style_benchmark/`](scripts/style_benchmark) follows
+the CLIPGaussian protocol (lego, hotdog, garden, bonsai; fire, mosaic, scream,
+starry night; text and image conditioning; 16 scene/style pairs per condition):
 
 ```bash
-PYTHON_BIN=/path/to/flare/bin/python \
-MIPNERF360_ROOT=/path/to/mipnerf360 \
-./scripts/run_mipnerf360.sh
+source scripts/style_benchmark/env.sh          # paths: STYLE_BENCH_ROOT, NERF_SYNTHETIC, MIPNERF360, ...
+scripts/style_benchmark/train_bases.sh         # FlaRe base models (style_* presets)
+python3 scripts/style_benchmark/make_jobs.py   # stylization + metric jobs
+python3 scripts/style_benchmark/gpu_queue.py --jobs $STYLE_BENCH_ROOT/jobs/benchmark.tsv --gpus 0
 ```
 
-### Deep Blending
+`clip_metrics.py` computes the CLIP metrics as CLIPGaussian's `metrics.py`, and
+`consistency_metrics.py` the short- and long-range consistency (RAFT optical
+flow, softmax splatting, LPIPS and RMSE between frames `i` and `i+1` / `i+7`).
+`aggregate.py` and `paper_tables.py` produce the tables. The metric scripts run
+in the CLIPGaussian environment (`GS_PYTHON`).
 
-The `drjohnson` and `playroom` scenes are trained at resolution `1`:
+### Ray tracing
 
-```bash
-PYTHON_BIN=/path/to/flare/bin/python \
-DEEP_BLENDING_ROOT=/path/to/deep_blending \
-./scripts/run_deep_blending.sh
-```
+[VIEWER.md](VIEWER.md) describes the optional OptiX ray tracer that renders a
+trained scene together with inserted meshes (glass or diffuse materials).
 
-### Tanks and Temples
+### LUT-Encoding
 
-The `truck` and `train` scenes are trained at resolution `1`:
+`scripts/encoding_2d_benchmark.py` runs the controlled 2D comparison of the
+LUT encoding with hash grids (`--help` lists the paper configuration).
+`scripts/calculate_model_size.py <checkpoint>` reports the inference-model size.
 
-```bash
-PYTHON_BIN=/path/to/flare/bin/python \
-TANDT_ROOT=/path/to/tandt \
-./scripts/run_tandt.sh
-```
-
-Every run receives a numeric `output/<run-id>` directory. Its per-scene
-evaluation summary is available in `stats/evaluation.json`. Do not launch multiple
-training scripts concurrently in the same checkout because run IDs are
-allocated from the shared `output/` directory.
-
-
-## Additional scripts
-
-Calculate the unpadded inference-model size and inspect checkpoint tensor
-shapes:
-
-```bash
-python scripts/calculate_model_size.py \
-    output/<run-id>/checkpoints/best.checkpoint
-```
-
-Run a quick CPU smoke test of the controlled LUT/hash benchmark:
-
-```bash
-python scripts/encoding_2d_benchmark.py \
-    --device cpu \
-    --steps 10 \
-    --batch-size 256 \
-    --eval-resolution 32 \
-    --log-every 5 \
-    --configs lut,hash_512 \
-    --functions smooth \
-    --seeds 0
-```
-
-See `python scripts/encoding_2d_benchmark.py --help` for the full paper
-configuration and output controls.
-
+<!-- PUBLIC-CITATION-START -->
 ## Citation
-
-If you use FlaRe in your work, please cite:
 
 ```bibtex
 @article{byrski2026flare,
@@ -530,6 +371,7 @@ If you use FlaRe in your work, please cite:
   url={https://arxiv.org/abs/2608.05920}
 }
 ```
+<!-- PUBLIC-CITATION-END -->
 
 ## License
 

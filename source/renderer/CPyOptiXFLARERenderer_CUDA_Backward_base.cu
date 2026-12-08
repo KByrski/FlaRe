@@ -8,9 +8,7 @@
 
 // *** *** *** *** ***
 
-// !!! !!! !!!
 __device__ int counter;
-// !!! !!! !!!
 
 // *** *** *** *** ***
 
@@ -60,7 +58,20 @@ static __global__ void __launch_bounds__(threads_per_block, 1) Backward_base_CUD
 	float2 *depth_and_index_ptr,
 	float3 *surface_normal_ptr,
 	float4 *normal_reg_accums_ptr,
-	float lambda_normal
+	float lambda_normal,
+
+	float *pixel_error_ptr,
+	float *error_score_ptr,
+	float *visibility_score_ptr,
+	float error_path_weight,
+
+	float3 *screen_R_ptr,
+	float3 *screen_D_ptr,
+	float3 *camera_F_ptr,
+	int *camera_indices_ptr,
+	float *projected_gradient_ptr,
+	int number_of_Gaussians,
+	float projected_gradient_path_weight
 ) {
 	while (true) {
 		int tid_start;
@@ -81,16 +92,16 @@ static __global__ void __launch_bounds__(threads_per_block, 1) Backward_base_CUD
 
 		// *****************************************************************************************
 
-		float T = T_ptr[pixel_ind]; // !!! !!! !!!
-		float3 RGB_aggregated = I_ptr[pixel_ind]; // !!! !!! !!!
+		float T = T_ptr[pixel_ind];
+		float3 RGB_aggregated = I_ptr[pixel_ind];
 
 		// *****************************************************************************************
 
 		// Depth regularization
-		float4 depth_reg_accums = depth_reg_accums_ptr[pixel_ind]; // !!! !!! !!!
+		float4 depth_reg_accums = depth_reg_accums_ptr[pixel_ind];
 
 		// Depth and normal regularization
-		float4 depth_normal_reg_prefix_sums = depth_normal_reg_prefix_sums_ptr[pixel_ind]; // !!! !!! !!!
+		float4 depth_normal_reg_prefix_sums = depth_normal_reg_prefix_sums_ptr[pixel_ind];
 
 		// Normal regularization
 		float4 normal_reg_accums = normal_reg_accums_ptr[pixel_ind];
@@ -100,8 +111,8 @@ static __global__ void __launch_bounds__(threads_per_block, 1) Backward_base_CUD
 
 		// *****************************************************************************************
 
-		int ind; // !!! !!! !!!
-		float t_hit; // !!! !!! !!!
+		int ind;
+		float t_hit;
 
 		// *****************************************************************************************
 
@@ -215,20 +226,16 @@ static __global__ void __launch_bounds__(threads_per_block, 1) Backward_base_CUD
 			float r_squared = __fmaf_rn(uv.x, uv.x, uv.y * uv.y);
 
 			float r_squared_pow_kappa_minus_one = __powf(r_squared, kappa - 1.0f);
-			// !!! !!! !!!
 			if (isnan(r_squared_pow_kappa_minus_one))
 				r_squared_pow_kappa_minus_one = 0.0f;
-			// !!! !!! !!!
 
 			float r_squared_pow_kappa = r_squared * r_squared_pow_kappa_minus_one;
 
 			// *************************************************************************************
 
-			// !!! !!! !!!
 			float dL_dA_delta1 = opacity * __expf(-0.5f * kappa_inv * r_squared_pow_kappa);
 			float dL_dA_msq = dL_dA_delta1;
 			float dL_dA = dL_dA_msq * (1.0f - opacity);
-			// !!! !!! !!!
 
 			// *************************************************************************************
 
@@ -243,9 +250,7 @@ static __global__ void __launch_bounds__(threads_per_block, 1) Backward_base_CUD
 			float t_unclamped = __fdividef(reg_a, t_hit) + reg_b;
 			float t = __saturatef(t_unclamped);
 
-			// !!! !!! !!!
 			opacity = T_prev * opacity_total;
-			// !!! !!! !!!
 
 			float o_accum = depth_normal_reg_prefix_sums.y;
 			float t_o_accum = depth_normal_reg_prefix_sums.z;
@@ -271,10 +276,10 @@ static __global__ void __launch_bounds__(threads_per_block, 1) Backward_base_CUD
 
 			// Depth and normal regularization
 			depth_normal_reg_prefix_sums = make_float4(
-				__fmaf_rn(opacity, dL_do, depth_normal_reg_prefix_sums.x), // !!! !!! !!! o_dL_do_prefix_sum (inclusive) !!! !!! !!!
+				__fmaf_rn(opacity, dL_do, depth_normal_reg_prefix_sums.x), // o_dL_do_prefix_sum (inclusive)
 				o_accum + opacity,
 				__fmaf_rn(t, opacity, t_o_accum),
-				__fmaf_rn(opacity, dLn_do, depth_normal_reg_prefix_sums.w) // !!! !!! !!! o_dLn_do_prefix_sum (inclusive) !!! !!! !!!
+				__fmaf_rn(opacity, dLn_do, depth_normal_reg_prefix_sums.w) // o_dLn_do_prefix_sum (inclusive)
 			);
 
 			// *************************************************************************************
@@ -282,7 +287,7 @@ static __global__ void __launch_bounds__(threads_per_block, 1) Backward_base_CUD
 			// Depth regularization
 			/*dL_dalpha = torch.where(
 				(T_total >= T_min)[:,:,0],
-				-((dL_do_total_chunk.unsqueeze(0) - o_dL_do_cum) / (1.0 - opacity[:,:,0])), # !!! !!! !!!
+				-((dL_do_total_chunk.unsqueeze(0) - o_dL_do_cum) / (1.0 - opacity[:,:,0])),
 				zeros.reshape(16, rgb.shape[1], -1)[:,:,0]
 			);
 			dL_dalpha = dL_dalpha + (dL_do * T_total[:,:,0]);
@@ -308,18 +313,21 @@ static __global__ void __launch_bounds__(threads_per_block, 1) Backward_base_CUD
 			// *************************************************************************************
 
 			bool active = (tid < number_of_rays) && (ind != -1) && (T_prev >= T_threshold);
+			if (active && error_score_ptr != nullptr) {
+				const float weighted_opacity = error_path_weight * opacity;
+				atomicAdd(error_score_ptr + ind, weighted_opacity * pixel_error_ptr[pixel_ind]);
+				atomicAdd(visibility_score_ptr + ind, weighted_opacity);
+			}
 
 			// *************************************************************************************
 
 			// dL/dRGB, dL/dA
 			if (T < T_threshold) {
-				// !!! !!! !!!
 				dL_dA_RGB = make_float3(
 					-T_prev * bg_color.x,
 					-T_prev * bg_color.y,
 					-T_prev * bg_color.z
 				);
-				// !!! !!! !!!
 				opacity_total = 0.0f;
 			}
 			float dL_dA_partial = __fdividef(
@@ -351,11 +359,9 @@ static __global__ void __launch_bounds__(threads_per_block, 1) Backward_base_CUD
 				__fmaf_rn(dL_dRGB.z, RGBA_param.z, dL_dA_RGB.z)
 			);
 
-			// !!! !!! !!!
 			dL_dRGB.x *= dL_dI.x;
 			dL_dRGB.y *= dL_dI.y;
 			dL_dRGB.z *= dL_dI.z;
-			// !!! !!! !!!
 
 			if (active) {
 				atomicAdd(dL_dRGB_ptr + (ind * 3) + 0, dL_dRGB.x);
@@ -409,6 +415,46 @@ static __global__ void __launch_bounds__(threads_per_block, 1) Backward_base_CUD
 				atomicAdd(dL_dm_ptr + (ind * 3) + 0, -dL_dm2.x + dL_dm3.x);
 				atomicAdd(dL_dm_ptr + (ind * 3) + 1, -dL_dm2.y + dL_dm3.y);
 				atomicAdd(dL_dm_ptr + (ind * 3) + 2, -dL_dm2.z + dL_dm3.z);
+
+				if (projected_gradient_ptr != nullptr) {
+					const float3 dL_dm_projected = make_float3(
+						-dL_dm2.x + dL_dm3.x,
+						-dL_dm2.y + dL_dm3.y,
+						-dL_dm2.z + dL_dm3.z
+					);
+					const float3 screen_R = screen_R_ptr[pixel_ind];
+					const float3 screen_D = screen_D_ptr[pixel_ind];
+					const float3 camera_F = camera_F_ptr[pixel_ind];
+					const float center_depth = __fmaf_rn(
+						m_param.x - O.x, camera_F.x,
+						__fmaf_rn(
+							m_param.y - O.y, camera_F.y,
+							(m_param.z - O.z) * camera_F.z
+						)
+					);
+					const int output_offset =
+						((camera_indices_ptr[pixel_ind] * number_of_Gaussians) + ind) * 2;
+					atomicAdd(
+						projected_gradient_ptr + output_offset,
+						projected_gradient_path_weight * center_depth * __fmaf_rn(
+							dL_dm_projected.x, screen_R.x,
+							__fmaf_rn(
+								dL_dm_projected.y, screen_R.y,
+								dL_dm_projected.z * screen_R.z
+							)
+						)
+					);
+					atomicAdd(
+						projected_gradient_ptr + output_offset + 1,
+						projected_gradient_path_weight * center_depth * __fmaf_rn(
+							dL_dm_projected.x, screen_D.x,
+							__fmaf_rn(
+								dL_dm_projected.y, screen_D.y,
+								dL_dm_projected.z * screen_D.z
+							)
+						)
+					);
+				}
 			}
 
 			// *************************************************************************************
@@ -430,9 +476,7 @@ static __global__ void __launch_bounds__(threads_per_block, 1) Backward_base_CUD
 
 			// dL/dq
 
-			// !!! !!! !!!
 			aa *= s;
-			// !!! !!! !!!
 
 			// *************************************************************************************
 
@@ -619,16 +663,14 @@ static __global__ void __launch_bounds__(threads_per_block, 1) Backward_base_CUD
 		// *****************************************************************************************
 
 		if (tid < number_of_rays) {
-			I_ptr[pixel_ind]     = make_float3(-dL_dA_RGB.x, -dL_dA_RGB.y, -dL_dA_RGB.z); // !!! !!! !!!
-			t_min_ptr[pixel_ind] = (ind != -1) ? nextafter(t_hit, INFINITY) : INFINITY;   // !!! !!! !!!
-			T_ptr[pixel_ind]     = T;                                                     // !!! !!! !!!
+			I_ptr[pixel_ind]     = make_float3(-dL_dA_RGB.x, -dL_dA_RGB.y, -dL_dA_RGB.z);
+			t_min_ptr[pixel_ind] = (ind != -1) ? nextafter(t_hit, INFINITY) : INFINITY;
+			T_ptr[pixel_ind]     = T;
 
 			// Depth and normal regularization
-			depth_normal_reg_prefix_sums_ptr[pixel_ind] = depth_normal_reg_prefix_sums; // !!! !!! !!!
+			depth_normal_reg_prefix_sums_ptr[pixel_ind] = depth_normal_reg_prefix_sums;
 
-			// !!! !!! !!!
 			is_active_ptr[tid] = ((ind != -1) && (T >= T_threshold));
-			// !!! !!! !!!
 		}
 	}
 }
@@ -669,7 +711,20 @@ void CPyOptiXFLARERenderer_CUDA::Backward_base(
 	float2 *depth_and_index,
 	float3 *surface_normal,
 	float4 *normal_reg_accums,
-	float lambda_normal
+	float lambda_normal,
+
+	float *pixel_error,
+	float *error_score,
+	float *visibility_score,
+	float error_path_weight,
+
+	float3 *screen_R,
+	float3 *screen_D,
+	float3 *camera_F,
+	int *camera_indices,
+	float *projected_gradient,
+	int number_of_Gaussians,
+	float projected_gradient_path_weight
 ) {
 	cudaError_t error_CUDA;
 	CUresult error_CUDA_Driver_API;
@@ -707,12 +762,10 @@ void CPyOptiXFLARERenderer_CUDA::Backward_base(
 
 	// *********************************************************************************************
 
-	// !!! !!! !!!
 	int pass_num = 0;
-	// !!! !!! !!!
 
 	while (number_of_rays > 0) {
-		launchParams.ray_indices = ray_indices[pass_num & 1]; // !!! !!! !!!
+		launchParams.ray_indices = ray_indices[pass_num & 1];
 
 		error_CUDA = cudaMemcpyAsync(launchParamsBuffer, &launchParams, sizeof(SLaunchParams) * 1, cudaMemcpyHostToDevice, stream);
 		if (error_CUDA != cudaSuccess) throw 0;
@@ -739,7 +792,7 @@ void CPyOptiXFLARERenderer_CUDA::Backward_base(
 
 		Backward_base_CUDA_kernel<<<min((number_of_rays + (threads_per_block - 1)) / threads_per_block, SM_count), threads_per_block, 0, stream>>>(
 			O, v,
-			ray_indices[pass_num & 1], // !!! !!! !!!
+			ray_indices[pass_num & 1],
 			t_hit, indices_hit, t_min, T, is_active,
 
 			number_of_rays,
@@ -762,7 +815,20 @@ void CPyOptiXFLARERenderer_CUDA::Backward_base(
 			depth_and_index,
 			surface_normal,
 			normal_reg_accums,
-			lambda_normal
+			lambda_normal,
+
+			pixel_error,
+			error_score,
+			visibility_score,
+			error_path_weight,
+
+			screen_R,
+			screen_D,
+			camera_F,
+			camera_indices,
+			projected_gradient,
+			number_of_Gaussians,
+			projected_gradient_path_weight
 		);
 		error_CUDA = cudaGetLastError();
 		if (error_CUDA != cudaSuccess) throw 0;
@@ -774,7 +840,7 @@ void CPyOptiXFLARERenderer_CUDA::Backward_base(
 				thrust::cuda::par.on(stream),
 				thrust::device_pointer_cast(is_active),
 				thrust::device_pointer_cast(is_active) + number_of_rays,
-				thrust::device_pointer_cast(indices_hit) // !!! !!! !!!
+				thrust::device_pointer_cast(indices_hit)
 			);
 
 			thrust::scatter_if(
@@ -786,13 +852,11 @@ void CPyOptiXFLARERenderer_CUDA::Backward_base(
 				thrust::device_pointer_cast(ray_indices[(pass_num + 1) & 1])
 			);
 
-			// !!! !!! !!!
 			number_of_rays = thrust::reduce(
 				thrust::cuda::par.on(stream),
 				thrust::device_pointer_cast(is_active),
 				thrust::device_pointer_cast(is_active) + number_of_rays
 			);
-			// !!! !!! !!!
 		} catch (...) {
 			throw 0;
 		}

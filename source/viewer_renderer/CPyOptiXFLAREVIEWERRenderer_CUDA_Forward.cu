@@ -11,9 +11,7 @@
 
 // *** *** *** *** ***
 
-// !!! !!! !!!
 __device__ int counter;
-// !!! !!! !!!
 
 // *** *** *** *** ***
 
@@ -29,17 +27,18 @@ constexpr int N_max_P_hit_object = 64;
 
 constexpr int number_of_frequencies_v_world = 4;
 
-constexpr int conditioning_variable_size = 96;
+constexpr int max_conditioning_variable_size = 96;
+constexpr int fixed_encoding_size = 32;
+constexpr int max_input_size = fixed_encoding_size + max_conditioning_variable_size;
 
 // *** *** *** *** ***
 
-const unsigned prime2 = 2654435761U;
 
 // *** *** *** *** ***
 
 template <
 	int L_start, int L
-> static __device__ __forceinline__ void HashEncoding2D_CUDA_kernel(
+> static __device__ __forceinline__ void LUTEncoding2D_CUDA_kernel(
 	float2 x_frag,
 
 	int lane_id,
@@ -49,65 +48,6 @@ template <
 
 	half2 &b0_b1
 ) {
-	// HASH ENCODING
-	/*float2 x_times_res = make_float2(
-		x_frag.x * res_int,
-		x_frag.y * res_int
-	);
-
-	int2 x_min = make_int2(__float2int_ru(x_times_res.x), __float2int_ru(x_times_res.y)); // !!! !!! !!!
-	int2 x_max = make_int2(x_min.x - 1, x_min.y - 1); // !!! !!! !!!
-	float2 x_coords = make_float2(x_min.x - x_times_res.x, x_min.y - x_times_res.y); // !!! !!! !!!
-
-	// MapPositive
-	x_min = make_int2(
-		((x_min.x << 1)) ^ (x_min.x >> 31),
-		((x_min.y << 1)) ^ (x_min.y >> 31)
-	);
-	x_max = make_int2(
-		((x_max.x << 1)) ^ (x_max.x >> 31),
-		((x_max.y << 1)) ^ (x_max.y >> 31)
-	);
-
-	// *********************************************************************************************
-
-	unsigned x_min_times_prime = x_min.y * prime2;
-	unsigned x_max_times_prime = x_max.y * prime2;
-
-	// *********************************************************************************************
-
-	int ind00;
-	asm("lop3.b32 %0, %1, %2, %3, 40;"
-		: "=r"(ind00)
-		:  "r"(x_min.x), "r"(x_min_times_prime), "r"(mask)
-	);
-
-	int ind10;
-	asm("lop3.b32 %0, %1, %2, %3, 40;"
-		: "=r"(ind10)
-		:  "r"(x_max.x), "r"(x_min_times_prime), "r"(mask)
-	);
-
-	int ind01;
-	asm("lop3.b32 %0, %1, %2, %3, 40;"
-		: "=r"(ind01)
-		:  "r"(x_min.x), "r"(x_max_times_prime), "r"(mask)
-	);
-
-	int ind11;
-	asm("lop3.b32 %0, %1, %2, %3, 40;"
-		: "=r"(ind11)
-		:  "r"(x_max.x), "r"(x_max_times_prime), "r"(mask)
-	);
-
-	// *********************************************************************************************
-
-	int L_num = L_start + (lane_id & 3);
-
-	float2 f00 = ((float2 *)features)[(ind00 * L) + L_num];
-	float2 f10 = ((float2 *)features)[(ind10 * L) + L_num];
-	float2 f01 = ((float2 *)features)[(ind01 * L) + L_num];
-	float2 f11 = ((float2 *)features)[(ind11 * L) + L_num];*/
 
 
 
@@ -116,14 +56,14 @@ template <
 	// Computing offsets using the exclusive prefix sum of the resolutions
 	int tmp;
 	int layer_size = res_int * res_int;
-	int offset = layer_size; // !!! !!! !!!
+	int offset = layer_size;
 
 	tmp = __shfl_up_sync(-1, offset, 1, 4);
 	offset += (((lane_id & 3) >= 1) ? tmp : 0);
 	tmp = __shfl_up_sync(-1, offset, 2, 4);
 	offset += (((lane_id & 3) >= 2) ? tmp : 0);
 
-	offset -= layer_size; // !!! !!! !!!
+	offset -= layer_size;
 
 	// *********************************************************************************************
 
@@ -218,13 +158,12 @@ static __device__ __forceinline__ void GenerateInputTensor(
 	int Gauss_ind,
 
 	float *features_P_hit_object_ptr,
+	int conditioning_variable_size,
 
 	int k,
-	half2 (&B)[16]
+	half2 (&B)[max_input_size / 8]
 ) {
-	// !!! !!! !!!
 	int lane_id = threadIdx.x & 31;
-	// !!! !!! !!!
 
 	float b;
 	float res_float;
@@ -234,12 +173,12 @@ static __device__ __forceinline__ void GenerateInputTensor(
 	int srcLane;
 
 	// *********************************************************************************************
-	// * HASH ENCODING: P_hit_object                                                               *
+	// * LUT ENCODING: P_hit_object                                                               *
 	// *********************************************************************************************
 
 	b = 1.5874010519681994747517056392723;
 
-	//res_float = -N_min_P_hit_object; // !!! !!! !!! HASH ENCODING !!! !!! !!!
+	//res_float = -N_min_P_hit_object; // LUT ENCODING
 	res_float = N_min_P_hit_object; // LUT ENCODING
 	if ((lane_id & 1) == 1) res_float *= b;
 	b *= b;
@@ -260,7 +199,7 @@ static __device__ __forceinline__ void GenerateInputTensor(
 
 	res_int = __float2int_rn(res_float);
 
-	HashEncoding2D_CUDA_kernel<0 * 4, 4>(uv, lane_id, res_int, mask, features_P_hit_object_ptr, B[0]);
+	LUTEncoding2D_CUDA_kernel<0 * 4, 4>(uv, lane_id, res_int, mask, features_P_hit_object_ptr, B[0]);
 
 	// *********************************************************************************************
 	// * POSITIONAL ENCODING: v_world                                                              *
@@ -287,8 +226,10 @@ static __device__ __forceinline__ void GenerateInputTensor(
 	int Gauss_ind_shuffle = __shfl_sync(-1, Gauss_ind, srcLane);
 
 	#pragma unroll
-	for (int i = 0; i < 12; ++i)
-		B[4 + i] = conditioning_variable_ptr[(Gauss_ind_shuffle * 48) + (i << 2) + (lane_id & 3)];
+	for (int i = 0; i < conditioning_variable_size / 8; ++i)
+		B[4 + i] = conditioning_variable_ptr[
+			(Gauss_ind_shuffle * (conditioning_variable_size / 2)) + (i << 2) + (lane_id & 3)
+		];
 }
 
 // *** *** *** *** ***
@@ -302,12 +243,12 @@ static __device__ __forceinline__ void Forward(
 	float *b3_shared,
 
 	int k,
-	half2 (&B)[16],
+	int input_size,
+	int input_stride,
+	half2 (&B)[max_input_size / 8],
 	float2 (&C)[8]
 ) {
-	// !!! !!! !!!
 	int lane_id = threadIdx.x & 31;
-	// !!! !!! !!!
 
 	int lane_mask_lo = lane_id & 15;
 	int lane_mask_hi = lane_id & 16;
@@ -333,7 +274,7 @@ static __device__ __forceinline__ void Forward(
 	// *********************************************************************************************
 
 	#pragma unroll
-	for (int j = 0; j < 16; j += 2) {
+	for (int j = 0; j < input_size / 8; j += 2) {
 		int col = lane_mask_hi + (j << 4);
 		int j_swizzled = (col & -128) | ((col ^ mask_swizzle) & 112);
 		int addr = A1_shared + j_swizzled;
@@ -346,7 +287,7 @@ static __device__ __forceinline__ void Forward(
 				"=r"(A21),
 				"=r"(A12),
 				"=r"(A22)
-				: "r"(addr + (i * 8 * (128 * 2)))
+				: "r"(addr + (i * 8 * (input_stride * 2)))
 			);
 
 			asm volatile(
@@ -497,6 +438,7 @@ static __device__ __forceinline__ void Forward(
 static __global__ void __launch_bounds__(threads_per_block, 1) Forward_CUDA_kernel(
 	half2 *conditioning_variable_ptr,
 	float *features_P_hit_object_ptr,
+	int conditioning_variable_size,
 	float3 *RGB_ptr,
 
 	half *A1_ptr,
@@ -533,9 +475,11 @@ static __global__ void __launch_bounds__(threads_per_block, 1) Forward_CUDA_kern
 	float shadow_multiplier
 ) {
 	extern __shared__ char scratchpad[];
+	const int input_size = fixed_encoding_size + conditioning_variable_size;
+	const int input_stride = ((input_size + 63) / 64) * 64;
 
 	half *A1_shared = (half *)scratchpad;
-	float *b1_shared = (float *)(A1_shared + (64 * 128));
+	float *b1_shared = (float *)(A1_shared + (64 * input_stride));
 	half *A2_shared = (half *)(b1_shared + 64);
 	float *b2_shared = (float *)(A2_shared + (64 * 64));
 	half *A3_shared = (half *)(b2_shared + 64);
@@ -544,9 +488,7 @@ static __global__ void __launch_bounds__(threads_per_block, 1) Forward_CUDA_kern
 
 	// *********************************************************************************************
 
-	// !!! !!! !!!
 	int lane_id = threadIdx.x & 31;
-	// !!! !!! !!!
 
 	int lane_mask_lo = lane_id & 15;
 	int lane_mask_hi = lane_id & 16;
@@ -563,15 +505,15 @@ static __global__ void __launch_bounds__(threads_per_block, 1) Forward_CUDA_kern
 
 	// *********************************************************************************************
 
-	int size = 64 * 128;
+	int size = 64 * input_size;
 
 	#pragma unroll
 	for (int i = threadIdx.x << 3; i < size; i += (threads_per_block * 8)) {
-		int row = i / 128;
-		int col = i - (row * 128);
+		int row = i / input_size;
+		int col = i - (row * input_size);
 		int col_swizzled = (col & -64) | ((((col & 63) >> 3) ^ (row & 7)) << 3);
 
-		__pipeline_memcpy_async(&A1_shared[(row * 128) + col_swizzled], &A1_ptr[i], 16);
+		__pipeline_memcpy_async(&A1_shared[(row * input_stride) + col_swizzled], &A1_ptr[i], 16);
 	}
 
 	__pipeline_commit();
@@ -638,17 +580,20 @@ static __global__ void __launch_bounds__(threads_per_block, 1) Forward_CUDA_kern
 
 	// *********************************************************************************************
 
-	size = ((16 * 16) + (25 * 25) + (40 * 40) + (64 * 64)) * 2;
+	const int feature_count = ((16 * 16) + (25 * 25) + (40 * 40) + (64 * 64)) * 2;
+	size = feature_count & -4;
 
 	#pragma unroll
 	for (int i = threadIdx.x << 2; i < size; i += (threads_per_block * 4))
 		__pipeline_memcpy_async(&features_shared[i], &features_P_hit_object_ptr[i], 16);
+	if (threadIdx.x < feature_count - size)
+		features_shared[size + threadIdx.x] = features_P_hit_object_ptr[size + threadIdx.x];
 
 	__pipeline_commit();
 
 	// *********************************************************************************************
 
-	int A1_shared_int = (int)__cvta_generic_to_shared(A1_shared) + (lane_mask_lo * (128 * 2));
+	int A1_shared_int = (int)__cvta_generic_to_shared(A1_shared) + (lane_mask_lo * (input_stride * 2));
 	b1_shared += (lane_id >> 2);
 	int A2_shared_int = (int)__cvta_generic_to_shared(A2_shared) + (lane_mask_lo * (64 * 2));
 	b2_shared += (lane_id >> 2);
@@ -681,13 +626,13 @@ static __global__ void __launch_bounds__(threads_per_block, 1) Forward_CUDA_kern
 
 		// *****************************************************************************************
 
-		float T = T_ptr[pixel_ind]; // !!! !!! !!!
-		float3 RGB_aggregated = bitmap_ptr[pixel_ind]; // !!! !!! !!!
+		float T = T_ptr[pixel_ind];
+		float3 RGB_aggregated = bitmap_ptr[pixel_ind];
 
 		// *****************************************************************************************
 
-		int ind; // !!! !!! !!!
-		float t_hit; // !!! !!! !!!
+		int ind;
+		float t_hit;
 
 		// *****************************************************************************************
 
@@ -774,17 +719,15 @@ static __global__ void __launch_bounds__(threads_per_block, 1) Forward_CUDA_kern
 
 			float4 RGBA;
 
-			// !!! !!! !!!
 			int lane_id = threadIdx.x & 31;
-			// !!! !!! !!!
 
 			// No buffering
 			#pragma unroll
 			for (int k = 0; k < 4; ++k) {
-				half2 B[16];
+				half2 B[max_input_size / 8];
 
 				GenerateInputTensor(
-					//uv, // HASH ENCODING
+					//uv, // LUT ENCODING
 					uv_normalized, // LUT ENCODING
 
 					v,
@@ -792,8 +735,9 @@ static __global__ void __launch_bounds__(threads_per_block, 1) Forward_CUDA_kern
 					conditioning_variable_ptr,
 					ind_clamped,
 
-					//features_P_hit_object_ptr, // HASH ENCODING
+					//features_P_hit_object_ptr, // LUT ENCODING
 					features_shared, // LUT ENCODING
+					conditioning_variable_size,
 
 					k,
 					B
@@ -810,6 +754,8 @@ static __global__ void __launch_bounds__(threads_per_block, 1) Forward_CUDA_kern
 					b3_shared,
 
 					k,
+					input_size,
+					input_stride,
 					B,
 					C
 				);
@@ -845,17 +791,13 @@ static __global__ void __launch_bounds__(threads_per_block, 1) Forward_CUDA_kern
 			float r_squared = __fmaf_rn(uv.x, uv.x, uv.y * uv.y);
 
 			// to maintain consistency of T computation between Forward and Backward method
-			// !!! !!! !!!
 			float r_squared_pow_kappa_minus_one = __powf(r_squared, kappa - 1.0f);
-			// !!! !!! !!!
 			if (isnan(r_squared_pow_kappa_minus_one))
 				r_squared_pow_kappa_minus_one = 0.0f;
-			// !!! !!! !!!
 
 			float r_squared_pow_kappa = r_squared * r_squared_pow_kappa_minus_one;
-			// !!! !!! !!!
 
-			float opacity = T * (opacity1 * __expf(-0.5f * kappa_inv * r_squared_pow_kappa) * RGBA.w); // !!! !!! !!!
+			float opacity = T * (opacity1 * __expf(-0.5f * kappa_inv * r_squared_pow_kappa) * RGBA.w);
 
 			if ((ind != -1) && (T >= T_threshold)) {
 				const float3 RGB_param = RGB_ptr[ind_clamped];
@@ -868,11 +810,9 @@ static __global__ void __launch_bounds__(threads_per_block, 1) Forward_CUDA_kern
 					RGBA.z *= shadow_multiplier;
 				}
 
-				// !!! !!! !!!
 				RGB_aggregated.x = __fmaf_rn(RGBA.x, opacity, RGB_aggregated.x);
 				RGB_aggregated.y = __fmaf_rn(RGBA.y, opacity, RGB_aggregated.y);
 				RGB_aggregated.z = __fmaf_rn(RGBA.z, opacity, RGB_aggregated.z);
-				// !!! !!! !!!
 
 				T = T - opacity;
 			}
@@ -895,12 +835,10 @@ static __global__ void __launch_bounds__(threads_per_block, 1) Forward_CUDA_kern
 				RGB_aggregated.y,
 				RGB_aggregated.z
 			);
-			t_min_ptr[pixel_ind] = (ind != -1) ? nextafterf(t_hit, INFINITY) : INFINITY; // !!! !!! !!!
-			T_ptr[pixel_ind] = T; // !!! !!! !!!
+			t_min_ptr[pixel_ind] = (ind != -1) ? nextafterf(t_hit, INFINITY) : INFINITY;
+			T_ptr[pixel_ind] = T;
 
-			// !!! !!! !!!
 			is_active_ptr[tid] = is_active;
-			// !!! !!! !!!
 		}
 
 		// *****************************************************************************************
@@ -912,6 +850,7 @@ static __global__ void __launch_bounds__(threads_per_block, 1) Forward_CUDA_kern
 void CPyOptiXFLAREVIEWERRenderer_CUDA::Forward(
 	half2 *conditioning_variable,
 	float *features_P_hit_object,
+	int conditioning_variable_size,
 	float3 *RGB,
 
 	half *A1,
@@ -953,8 +892,10 @@ void CPyOptiXFLAREVIEWERRenderer_CUDA::Forward(
 
 	// *********************************************************************************************
 
+	const int input_size = fixed_encoding_size + conditioning_variable_size;
+	const int input_stride = ((input_size + 63) / 64) * 64;
 	const int size =
-		(sizeof(half) * 64 * 128) +
+		(sizeof(half) * 64 * input_stride) +
 		(sizeof(float) * 64) +
 		(sizeof(half) * 64 * 64) +
 		(sizeof(float) * 64) +
@@ -986,9 +927,7 @@ void CPyOptiXFLAREVIEWERRenderer_CUDA::Forward(
 
 	// *********************************************************************************************
 
-	// !!! !!! !!!
 	int pass_num = 0;
-	// !!! !!! !!!
 
 	// *********************************************************************************************
 
@@ -1006,9 +945,7 @@ void CPyOptiXFLAREVIEWERRenderer_CUDA::Forward(
 		error_CUDA = cudaMemcpy(ray_indices_initial_ptr, ray_indices[pass_num & 1], sizeof(int) * number_of_rays, cudaMemcpyDeviceToDevice);
 		if (error_CUDA != CUDA_SUCCESS) throw 0;
 
-		// !!! !!! !!!
 		int number_of_rays_initial = number_of_rays;
-		// !!! !!! !!!
 
 		// *****************************************************************************************
 
@@ -1035,7 +972,7 @@ void CPyOptiXFLAREVIEWERRenderer_CUDA::Forward(
 		// *********************************************************************************************
 
 		while (number_of_rays > 0) {
-			launchParams.ray_indices = ray_indices[pass_num & 1]; // !!! !!! !!!
+			launchParams.ray_indices = ray_indices[pass_num & 1];
 
 			error_CUDA = cudaMemcpyAsync(launchParamsBuffer, &launchParams, sizeof(SLaunchParams) * 1, cudaMemcpyHostToDevice, stream);
 			if (error_CUDA != cudaSuccess) throw 0;
@@ -1063,6 +1000,7 @@ void CPyOptiXFLAREVIEWERRenderer_CUDA::Forward(
 			Forward_CUDA_kernel<<<min((number_of_rays + (threads_per_block - 1)) / threads_per_block, SM_count), threads_per_block, size, stream>>>(
 				conditioning_variable,
 				features_P_hit_object,
+			conditioning_variable_size,
 				RGB,
 
 				A1,
@@ -1073,7 +1011,7 @@ void CPyOptiXFLAREVIEWERRenderer_CUDA::Forward(
 				b3,
 
 				O_ptr, v_ptr,
-				ray_indices[pass_num & 1], // !!! !!! !!!
+				ray_indices[pass_num & 1],
 				t_hit, indices_hit, t_min_ptr, T_ptr, is_active_ptr, bitmap,
 
 				number_of_rays,
@@ -1098,7 +1036,7 @@ void CPyOptiXFLAREVIEWERRenderer_CUDA::Forward(
 					thrust::cuda::par.on(stream),
 					thrust::device_pointer_cast(is_active_ptr),
 					thrust::device_pointer_cast(is_active_ptr) + number_of_rays,
-					thrust::device_pointer_cast(indices_hit) // !!! !!! !!!
+					thrust::device_pointer_cast(indices_hit)
 				);
 
 				thrust::scatter_if(
@@ -1110,13 +1048,11 @@ void CPyOptiXFLAREVIEWERRenderer_CUDA::Forward(
 					thrust::device_pointer_cast(ray_indices[(pass_num + 1) & 1])
 				);
 
-				// !!! !!! !!!
 				number_of_rays = thrust::reduce(
 					thrust::cuda::par.on(stream),
 					thrust::device_pointer_cast(is_active_ptr),
 					thrust::device_pointer_cast(is_active_ptr) + number_of_rays
 				);
-				// !!! !!! !!!
 			} catch (...) {
 				throw 0;
 			}
@@ -1168,7 +1104,6 @@ void CPyOptiXFLAREVIEWERRenderer_CUDA::Forward(
 				thrust::device_pointer_cast(stack[stack_size].is_active),
 				thrust::device_pointer_cast(stack[stack_size].is_active) + number_of_rays_initial
 			);
-			// !!! !!! !!!
 		} catch (...) {
 			throw 0;
 		}
@@ -1178,20 +1113,16 @@ void CPyOptiXFLAREVIEWERRenderer_CUDA::Forward(
 				error_CUDA = cudaMemcpy(stack[stack_size].ray_indices_initial, ray_indices_initial_ptr, sizeof(int) * number_of_rays_initial, cudaMemcpyDeviceToDevice);
 				if (error_CUDA != cudaSuccess) throw 0;
 
-				// !!! !!! !!!
 				stack[stack_size].number_of_rays_initial = number_of_rays_initial;
 				stack[stack_size].processed = false;
 				++stack_size;
-				// !!! !!! !!!
 
 				try {
-					// !!! !!! !!!
 					number_of_rays = thrust::reduce(
 						thrust::cuda::par.on(stream),
 						thrust::device_pointer_cast(is_active_ptr),
 						thrust::device_pointer_cast(is_active_ptr) + number_of_rays_initial
 					);
-					// !!! !!! !!!
 				} catch (...) {
 					throw 0;
 				}
@@ -1200,9 +1131,7 @@ void CPyOptiXFLAREVIEWERRenderer_CUDA::Forward(
 					--stack_size;
 				} while ((stack_size >= 0) && stack[stack_size].processed);
 
-				// !!! !!! !!!
 				if (stack_size < 0) break;
-				// !!! !!! !!!
 
 				ray_indices_initial_ptr = stack[stack_size].ray_indices_initial;
 				O_ptr = stack[stack_size].O;
@@ -1211,22 +1140,18 @@ void CPyOptiXFLAREVIEWERRenderer_CUDA::Forward(
 				t_min_ptr = stack[stack_size].t_min;
 				is_active_ptr = stack[stack_size].is_active;
 
-				// !!! !!! !!!
 				number_of_rays_initial = stack[stack_size].number_of_rays_initial;
 				number_of_rays = stack[stack_size].number_of_rays;
 				stack[stack_size].processed = true;
 				++stack_size;
-				// !!! !!! !!!
 			}
 		} else {
 			try {
-				// !!! !!! !!!
 				number_of_rays = thrust::reduce(
 					thrust::cuda::par.on(stream),
 					thrust::device_pointer_cast(is_active_ptr),
 					thrust::device_pointer_cast(is_active_ptr) + number_of_rays_initial
 				);
-				// !!! !!! !!!
 			} catch (...) {
 				throw 0;
 			}
@@ -1236,9 +1161,7 @@ void CPyOptiXFLAREVIEWERRenderer_CUDA::Forward(
 					--stack_size;
 				} while ((stack_size >= 0) && stack[stack_size].processed);
 
-				// !!! !!! !!!
 				if (stack_size < 0) break;
-				// !!! !!! !!!
 
 				ray_indices_initial_ptr = stack[stack_size].ray_indices_initial;
 				O_ptr = stack[stack_size].O;
@@ -1247,12 +1170,10 @@ void CPyOptiXFLAREVIEWERRenderer_CUDA::Forward(
 				t_min_ptr = stack[stack_size].t_min;
 				is_active_ptr = stack[stack_size].is_active;
 
-				// !!! !!! !!!
 				number_of_rays_initial = stack[stack_size].number_of_rays_initial;
 				number_of_rays = stack[stack_size].number_of_rays;
 				stack[stack_size].processed = true;
 				++stack_size;
-				// !!! !!! !!!
 			}
 		}
 
@@ -1263,7 +1184,7 @@ void CPyOptiXFLAREVIEWERRenderer_CUDA::Forward(
 				thrust::cuda::par.on(stream),
 				thrust::device_pointer_cast(is_active_ptr),
 				thrust::device_pointer_cast(is_active_ptr) + number_of_rays_initial,
-				thrust::device_pointer_cast(indices_hit) // !!! !!! !!!
+				thrust::device_pointer_cast(indices_hit)
 			);
 
 			thrust::scatter_if(

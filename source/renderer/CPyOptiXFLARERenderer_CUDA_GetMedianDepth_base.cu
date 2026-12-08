@@ -8,9 +8,7 @@
 
 // *** *** *** *** ***
 
-// !!! !!! !!!
 __device__ int counter;
-// !!! !!! !!!
 
 // *** *** *** *** ***
 
@@ -60,13 +58,13 @@ static __global__ void __launch_bounds__(threads_per_block, 1) GetMedianDepth_ba
 
 		// *****************************************************************************************
 
-		float T = T_ptr[pixel_ind]; // !!! !!! !!!
-		float2 depth_and_index = make_float2(INFINITY, __int_as_float(-1)); // !!! !!! !!!
+		float T = T_ptr[pixel_ind];
+		float2 depth_and_index = make_float2(INFINITY, __int_as_float(-1));
 
 		// *****************************************************************************************
 
-		int ind; // !!! !!! !!!
-		float t_hit; // !!! !!! !!!
+		int ind;
+		float t_hit;
 
 		// *****************************************************************************************
 
@@ -148,19 +146,15 @@ static __global__ void __launch_bounds__(threads_per_block, 1) GetMedianDepth_ba
 			float r_squared = __fmaf_rn(uv.x, uv.x, uv.y * uv.y);
 
 			// to maintain consistency of T computation between Forward and Backward method
-			// !!! !!! !!!
 			float r_squared_pow_kappa_minus_one = __powf(r_squared, kappa - 1.0f);
-			// !!! !!! !!!
 			if (isnan(r_squared_pow_kappa_minus_one))
 				r_squared_pow_kappa_minus_one = 0.0f;
-			// !!! !!! !!!
 
 			float r_squared_pow_kappa = r_squared * r_squared_pow_kappa_minus_one;
-			// !!! !!! !!!
 
-			float opacity = T * (opacity1 * __expf(-0.5f * kappa_inv * r_squared_pow_kappa)); // !!! !!! !!!
+			float opacity = T * (opacity1 * __expf(-0.5f * kappa_inv * r_squared_pow_kappa));
 
-			if ((ind != -1) && (T >= T_threshold) && (T > 0.5)) { // !!! !! !!!
+			if ((ind != -1) && (T >= T_threshold) && (T > 0.5)) {
 				depth_and_index = make_float2(t_hit, __int_as_float(ind));
 				T = T - opacity;
 			}
@@ -169,17 +163,15 @@ static __global__ void __launch_bounds__(threads_per_block, 1) GetMedianDepth_ba
 		// *****************************************************************************************
 
 		if (tid < number_of_rays) {
-			bool is_active = ((ind != -1) && (T >= T_threshold) && (T > 0.5)); // !!! !! !!!
+			bool is_active = ((ind != -1) && (T >= T_threshold) && (T > 0.5));
 
-			t_min_ptr[pixel_ind] = (ind != -1) ? nextafter(t_hit, INFINITY) : INFINITY; // !!! !!! !!!
-			T_ptr[pixel_ind] = T; // !!! !!! !!!
+			t_min_ptr[pixel_ind] = (ind != -1) ? nextafter(t_hit, INFINITY) : INFINITY;
+			T_ptr[pixel_ind] = T;
 
 			if ((pass_num == 0) || isfinite(depth_and_index.x))
 				depth_and_index_ptr[pixel_ind] = depth_and_index;
 
-			// !!! !!! !!!
 			is_active_ptr[tid] = is_active;
-			// !!! !!! !!!
 		}
 
 		// *****************************************************************************************
@@ -240,12 +232,10 @@ void CPyOptiXFLARERenderer_CUDA::GetMedianDepth_base(
 
 	// *********************************************************************************************
 
-	// !!! !!! !!!
 	int pass_num = 0;
-	// !!! !!! !!!
 
 	while (number_of_rays > 0) {
-		launchParams.ray_indices = ray_indices[pass_num & 1]; // !!! !!! !!!
+		launchParams.ray_indices = ray_indices[pass_num & 1];
 
 		error_CUDA = cudaMemcpyAsync(launchParamsBuffer, &launchParams, sizeof(SLaunchParams) * 1, cudaMemcpyHostToDevice, stream);
 		if (error_CUDA != cudaSuccess) throw 0;
@@ -272,7 +262,7 @@ void CPyOptiXFLARERenderer_CUDA::GetMedianDepth_base(
 
 		GetMedianDepth_base_CUDA_kernel<<<min((number_of_rays + (threads_per_block - 1)) / threads_per_block, SM_count), threads_per_block, 0, stream>>>(
 			O, v,
-			ray_indices[pass_num & 1], // !!! !!! !!!
+			ray_indices[pass_num & 1],
 			t_hit, indices_hit, t_min, T, is_active,
 
 			number_of_rays,
@@ -294,7 +284,7 @@ void CPyOptiXFLARERenderer_CUDA::GetMedianDepth_base(
 				thrust::cuda::par.on(stream),
 				thrust::device_pointer_cast(is_active),
 				thrust::device_pointer_cast(is_active) + number_of_rays,
-				thrust::device_pointer_cast(indices_hit) // !!! !!! !!!
+				thrust::device_pointer_cast(indices_hit)
 			);
 
 			thrust::scatter_if(
@@ -306,13 +296,11 @@ void CPyOptiXFLARERenderer_CUDA::GetMedianDepth_base(
 				thrust::device_pointer_cast(ray_indices[(pass_num + 1) & 1])
 			);
 
-			// !!! !!! !!!
 			number_of_rays = thrust::reduce(
 				thrust::cuda::par.on(stream),
 				thrust::device_pointer_cast(is_active),
 				thrust::device_pointer_cast(is_active) + number_of_rays
 			);
-			// !!! !!! !!!
 		} catch (...) {
 			throw 0;
 		}

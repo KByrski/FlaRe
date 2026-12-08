@@ -13,7 +13,7 @@ import torch
 import sys
 from datetime import datetime
 import numpy as np
-import random
+from utils.random_utils import seed_global_generators
 
 def inverse_sigmoid(x):
     return torch.log(x/(1-x))
@@ -80,7 +80,7 @@ def build_rotation(r):
 
     q = r / norm[:, None]
 
-    R = torch.zeros((q.size(0), 3, 3), device='cuda')
+    R = torch.zeros((q.size(0), 3, 3), dtype=q.dtype, device=q.device)
 
     r = q[:, 0]
     x = q[:, 1]
@@ -109,7 +109,7 @@ def build_scaling_rotation(s, r):
     L = R @ L
     return L
 
-def safe_state(silent):
+def safe_state(silent, seed=0):
     old_f = sys.stdout
     class F:
         def __init__(self, silent):
@@ -127,7 +127,5 @@ def safe_state(silent):
 
     sys.stdout = F(silent)
 
-    random.seed(0)
-    np.random.seed(0)
-    torch.manual_seed(0)
+    seed_global_generators(seed)
     torch.cuda.set_device(torch.device("cuda:0"))

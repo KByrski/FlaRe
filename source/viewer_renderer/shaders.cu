@@ -64,7 +64,7 @@ extern "C" __global__ void __raygen__() {
 
 	// *********************************************************************************************
 
-	int last_instance_ind = -1; // !!! !!! !!!
+	int last_instance_ind = -1;
 	float last_t;
 
 	for (int i = 0; i < HIT_BUFFER_SIZE; ++i) {
@@ -86,7 +86,7 @@ extern "C" __global__ void __raygen__() {
 				bool is_lit = true;
 
 				for (int j = 0; j < optixLaunchParams.number_of_lights; ++j) {
-					float *lights_addr = ((float *)optixLaunchParams.lights) + (j * 6); // !!! !!! !!!
+					float *lights_addr = ((float *)optixLaunchParams.lights) + (j * 6);
 					float3 L = *((float3 *)(lights_addr + 3));
 
 					float3 P_hit = make_float3(
@@ -108,7 +108,7 @@ extern "C" __global__ void __raygen__() {
 						OPTIX_RAY_FLAG_DISABLE_ANYHIT | OPTIX_RAY_FLAG_TERMINATE_ON_FIRST_HIT,
 						0,
 						1,
-						1, // !!! !!! !!!
+						1,
 
 						is_lit_current
 					);
@@ -118,7 +118,7 @@ extern "C" __global__ void __raygen__() {
 
 				if (!is_lit)
 					// We code the shadow boolean flag as the sign bit... .
-					t_out = -t_out; // !!! !!! !!!
+					t_out = -t_out;
 			}
 		}
 
@@ -285,7 +285,7 @@ extern "C" __global__ void __raygen__shadows() {
 		);
 
 		// Acquiring material properties
-		float *material_addr = ((float *)optixLaunchParams.materials) + (instance_ind * 6); // !!! !!! !!!
+		float *material_addr = ((float *)optixLaunchParams.materials) + (instance_ind * 6);
 		float3 Id = *((float3 *)(material_addr + 0));
 		float kd_old = *((float *)(material_addr + 3));
 
@@ -320,7 +320,7 @@ extern "C" __global__ void __raygen__shadows() {
 			eta_inv = eta_old;
 			eta = eta_old_inv;
 
-			kd = 0.0f; // !!! !!! !!!
+			kd = 0.0f;
 		}
 		float cos_theta_2;
 		bool TIR = GetCosTheta2ForRefraction(cos_theta_1, eta_inv, cos_theta_2);
@@ -333,10 +333,8 @@ extern "C" __global__ void __raygen__shadows() {
 		} else
 			F1 = 1.0f;
 
-		// !!! !!! !!!
 		T_R *= F1;
 		T_T *= (1.0f - F1) * (1.0f - kd);
-		// !!! !!! !!!
 
 		// *************************************************************************************
 
@@ -351,7 +349,7 @@ extern "C" __global__ void __raygen__shadows() {
 		}
 
 		for (int i = 0; i < optixLaunchParams.number_of_lights; ++i) {
-			float *lights_addr = ((float *)optixLaunchParams.lights) + (i * 6); // !!! !!! !!!
+			float *lights_addr = ((float *)optixLaunchParams.lights) + (i * 6);
 			float3 Is = *((float3 *)(lights_addr + 0));
 			float3 L = *((float3 *)(lights_addr + 3));
 
@@ -370,7 +368,7 @@ extern "C" __global__ void __raygen__shadows() {
 				OPTIX_RAY_FLAG_DISABLE_ANYHIT | OPTIX_RAY_FLAG_TERMINATE_ON_FIRST_HIT,
 				0,
 				1,
-				0, // !!! !!! !!!
+				0,
 
 				is_lit
 			);
@@ -560,7 +558,7 @@ extern "C" __global__ void __anyhit__mesh() {
 	// *** *** *** *** ***
 
 	float2 tmp1 = make_float2(t_hit, __int_as_float(instance_ind));
-	float2 tmp2 = make_float2(INFINITY, -1); // !!! !!! !!!
+	float2 tmp2 = make_float2(INFINITY, -1);
 
 	int i;
 	for (i = 0; i < number_of_hits; ++i) {

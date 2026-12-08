@@ -10,11 +10,11 @@ import viewer code.
 
 ## Build
 
-Use the same CUDA 12.4, PyTorch environment, and OptiX SDK as the main renderer:
+Use the same CUDA, PyTorch environment, and OptiX SDK as the main renderer:
 
 ```bash
 OPTIX_DIRECTORY="/path/to/NVIDIA-OptiX-SDK-8.x" \
-PYTHON=/path/to/flare-public-cu124/bin/python \
+PYTHON="$CONDA_PREFIX/bin/python" \
 CUDA_ARCH=89 \
 ./build_viewer.sh
 ```
@@ -55,7 +55,7 @@ Space/C for vertical movement, arrow keys for camera rotation, R to save the
 current frame, and Q or Escape to exit. Headless mode remains useful through SSH
 and for reproducible screenshots.
 
-The default glass IOR is 1.12, matching the accepted Garden visualization;
+The default glass IOR is 1.12;
 pass `--ior` explicitly for other materials. `--supersample N` renders at N times
 the output dimensions and downsamples with Lanczos.
 

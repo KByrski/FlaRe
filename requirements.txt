@@ -1,10 +1,11 @@
---extra-index-url https://download.pytorch.org/whl/cu124
+--extra-index-url https://download.pytorch.org/whl/cu128
 
 numpy==1.26.4
+gsplat==1.5.3
 open_clip_torch==3.3.0
 open3d-cpu==0.19.0
 Pillow==12.1.1
 plyfile==0.8.1
-torch==2.6.0+cu124
-torchvision==0.21.0+cu124
+torch==2.7.1+cu128
+torchvision==0.22.1+cu128
 tqdm==4.67.1

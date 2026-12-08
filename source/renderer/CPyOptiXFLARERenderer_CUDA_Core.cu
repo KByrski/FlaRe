@@ -2,6 +2,7 @@
 
 #include <math.h>
 #include <stdio.h> // Needed on Linux
+#include <algorithm>
 #include <string>
 
 #ifndef _WIN32
@@ -11,9 +12,17 @@
 #include "CPyOptiXFLARERenderer_CUDA.h"
 #include "Header.cuh"
 
-// !!! !!! !!!
 #include "optix_function_table_definition.h" // Included only in one file
-// !!! !!! !!!
+
+// *** *** *** *** ***
+
+// 1 builds the BVH as the first stage-2 version did (PREFER_FAST_TRACE, IAS
+// without compaction). It changes the order of hits with equal t and lowered
+// room test PSNR together with empty_cache every 100 iterations; kept for A/B
+// tests only.
+#ifndef FLARE_BVH_PREFER_FAST_TRACE
+#define FLARE_BVH_PREFER_FAST_TRACE 0
+#endif
 
 // *** *** *** *** ***
 
@@ -88,7 +97,7 @@ CPyOptiXFLARERenderer_CUDA::CPyOptiXFLARERenderer_CUDA(
 
 	pipelineCompileOptions.traversableGraphFlags = OPTIX_TRAVERSABLE_GRAPH_FLAG_ALLOW_SINGLE_LEVEL_INSTANCING;
 	pipelineCompileOptions.usesMotionBlur = false;
-	pipelineCompileOptions.numPayloadValues = 2;
+	pipelineCompileOptions.numPayloadValues = 2 * HIT_BUFFER_SIZE;
 	pipelineCompileOptions.numAttributeValues = 0;
 	pipelineCompileOptions.exceptionFlags = OPTIX_EXCEPTION_FLAG_NONE;
 	pipelineCompileOptions.pipelineLaunchParamsVariableName = "optixLaunchParams";
@@ -99,12 +108,13 @@ CPyOptiXFLARERenderer_CUDA::CPyOptiXFLARERenderer_CUDA(
 		&moduleCompileOptions,
 		&pipelineCompileOptions,
 		shaders,
-		strlen(shaders),
+		shadersSize,
 		NULL, NULL,
 		&module
 	);
 
 	free(shaders);
+	if (error_OptiX != OPTIX_SUCCESS) throw 0;
 
 	// *********************************************************************************************
 
@@ -361,6 +371,9 @@ CPyOptiXFLARERenderer_CUDA::CPyOptiXFLARERenderer_CUDA(
 
 	OptixAccelBuildOptions accel_options = {};
 	accel_options.buildFlags = OPTIX_BUILD_FLAG_ALLOW_COMPACTION;
+#if FLARE_BVH_PREFER_FAST_TRACE
+	accel_options.buildFlags |= OPTIX_BUILD_FLAG_PREFER_FAST_TRACE;
+#endif
 	accel_options.operation  = OPTIX_BUILD_OPERATION_BUILD;
 
 	// *********************************************************************************************
@@ -464,8 +477,8 @@ CPyOptiXFLARERenderer_CUDA::CPyOptiXFLARERenderer_CUDA(
 	// *********************************************************************************************
 
 	this->chi_square_squared_radius = chi_square_squared_radius;
-	instancesBuffer = NULL; // !!! !!! !!!
-	IASBuffer = NULL; // !!! !!! !!!
+	instancesBuffer = NULL;
+	IASBuffer = NULL;
 
 	// *********************************************************************************************
 
@@ -521,8 +534,50 @@ CPyOptiXFLARERenderer_CUDA::CPyOptiXFLARERenderer_CUDA(
 
 	// *********************************************************************************************
 
+	error_CUDA = cudaMalloc(&scan_output, sizeof(int) * max_batch_size);
+	if (error_CUDA != cudaSuccess) throw 0;
+
+	// *********************************************************************************************
+
 	error_CUDA = cudaStreamCreate(&stream);
 	if (error_CUDA != cudaSuccess) throw 0;
+}
+
+// *** *** *** *** ***
+
+// Carves one pass (ray list and hit buffer) out of the grow-only hit store.
+// Each pass is contiguous because the kernels address hit slot i of ray tid as
+// (i * number_of_rays) + tid.
+CPyOptiXFLARERenderer_CUDA::StoredPass CPyOptiXFLARERenderer_CUDA::AllocateStoredPass(int number_of_rays) {
+	const size_t ray_bytes = ((sizeof(int) * number_of_rays) + 255) & ~((size_t)255);
+	const size_t hit_bytes = ((sizeof(float) * HIT_BUFFER_SIZE * number_of_rays) + 255) & ~((size_t)255);
+	const size_t bytes = ray_bytes + (2 * hit_bytes);
+
+	while (
+		(hit_store_chunk < hit_store_chunks.size()) &&
+		(hit_store_offset + bytes > hit_store_chunks[hit_store_chunk].second)
+	) {
+		++hit_store_chunk;
+		hit_store_offset = 0;
+	}
+	if (hit_store_chunk == hit_store_chunks.size()) {
+		const size_t chunk_bytes = std::max(bytes, ((size_t)256) << 20);
+		char *chunk;
+		cudaError_t error_CUDA = cudaMalloc(&chunk, chunk_bytes);
+		if (error_CUDA != cudaSuccess) throw 0;
+		hit_store_chunks.push_back(std::make_pair(chunk, chunk_bytes));
+		hit_store_offset = 0;
+	}
+
+	char *base = hit_store_chunks[hit_store_chunk].first + hit_store_offset;
+	hit_store_offset += bytes;
+
+	StoredPass pass;
+	pass.number_of_rays = number_of_rays;
+	pass.ray_indices = (int *)base;
+	pass.t_hit = (float *)(base + ray_bytes);
+	pass.indices_hit = (int *)(base + ray_bytes + hit_bytes);
+	return pass;
 }
 
 // *** *** *** *** ***
@@ -569,7 +624,6 @@ static __global__ void GenerateInstances(
 		bb = bb * s;			   float bc = q_param.y * cs; float bd = q_param.y * ds;
 		cc = cc * s;			   float cd = q_param.z * ds;       dd = dd * s;
 	
-		// !!! !!! !!!
 		/*float scale_squared = 1.0f + ((2.0f * logf(opacity)) / chi_square_squared_radius);
 		scale_squared = (scale_squared < 0.0f) ? 0.0f : scale_squared;
 
@@ -577,9 +631,7 @@ static __global__ void GenerateInstances(
 
 		s_param.x *= scale;
 		s_param.y *= scale;*/
-		// !!! !!! !!!
 
-		// !!! !!! !!!
 		float scale_power = kappa * (11.3449f + (2.0f * logf(opacity)));
 		scale_power = (scale_power < 0.0f) ? 0.0f : scale_power;
 
@@ -587,7 +639,6 @@ static __global__ void GenerateInstances(
 
 		s_param.x *= scale;
 		s_param.y *= scale;
-		// !!! !!! !!!
 
 		float Q11 = s_param.x * (1.0f - cc - dd);
 		float Q12 = s_param.y * (bc - ad);
@@ -691,14 +742,26 @@ void CPyOptiXFLARERenderer_CUDA::SetGeometry(
 	cudaError_t error_CUDA;
 	OptixResult error_OptiX;
 
+	// Hits stored by Forward_training belong to the previous geometry.
+	++geometry_version;
+	stored_passes.clear();
+
 	// *********************************************************************************************
 
-	if (instancesBuffer != NULL) {
-		error_CUDA = cudaFree(instancesBuffer);
-		if (error_CUDA != cudaSuccess) throw 0;
-	}
-	error_CUDA = cudaMalloc(&instancesBuffer, sizeof(OptixInstance) * ((number_of_Gaussians + 31) & -32)); // !!! !!! !!!
-	if (error_CUDA != cudaSuccess) throw 0;
+	// The instance, temporary, build and IAS buffers only grow: SetGeometry runs
+	// every training iteration, and cudaFree would synchronize the device each
+	// time. The build flags and the compaction are unchanged, so the BVH and the
+	// order in which hits with equal t are reported stay the same.
+	auto reserve = [](void *&buffer, size_t &capacity, size_t bytes) {
+		if (bytes <= capacity) return;
+		if (buffer != NULL) {
+			if (cudaFree(buffer) != cudaSuccess) throw 0;
+		}
+		if (cudaMalloc(&buffer, bytes) != cudaSuccess) throw 0;
+		capacity = bytes;
+	};
+
+	reserve(instancesBuffer, instances_capacity, sizeof(OptixInstance) * ((number_of_Gaussians + 31) & -32));
 
 	GenerateInstances<<<(number_of_Gaussians + 63) >> 6, 64, ((20 * 64) + 7) << 2>>>(
 		(float3 *)m, (float2 *)s, (float4 *)q,
@@ -711,13 +774,14 @@ void CPyOptiXFLARERenderer_CUDA::SetGeometry(
 	error_CUDA = cudaGetLastError();
 	if (error_CUDA != cudaSuccess) throw 0;
 
-	error_CUDA = cudaDeviceSynchronize();
-	if (error_CUDA != cudaSuccess) throw 0;
-
 	// *********************************************************************************************
 
 	OptixAccelBuildOptions accel_options = {};
+#if FLARE_BVH_PREFER_FAST_TRACE
+	accel_options.buildFlags = OPTIX_BUILD_FLAG_PREFER_FAST_TRACE;
+#else
 	accel_options.buildFlags = OPTIX_BUILD_FLAG_ALLOW_COMPACTION;
+#endif
 	accel_options.operation  = OPTIX_BUILD_OPERATION_BUILD;
 
 	// *********************************************************************************************
@@ -739,25 +803,35 @@ void CPyOptiXFLARERenderer_CUDA::SetGeometry(
 	);
 	if (error_OptiX != OPTIX_SUCCESS) throw 0;
 
-	// *********************************************************************************************
+	reserve(IAS_temp_buffer, IAS_temp_capacity, blasBufferSizes.tempSizeInBytes);
+#if FLARE_BVH_PREFER_FAST_TRACE
+	reserve(IASBuffer, IAS_capacity, blasBufferSizes.outputSizeInBytes);
 
-	unsigned long long *compactedSizeBuffer;
-	error_CUDA = cudaMalloc(&compactedSizeBuffer, sizeof(unsigned long long) * 1);
-	if (error_CUDA != cudaSuccess) throw 0;
+	error_OptiX = optixAccelBuild(
+		optixContext,
+		0,
+		&accel_options,
+		&instances_input,
+		1,
+		(CUdeviceptr)IAS_temp_buffer,
+		blasBufferSizes.tempSizeInBytes,
+		(CUdeviceptr)IASBuffer,
+		blasBufferSizes.outputSizeInBytes,
+		&IAS,
+		NULL,
+		0
+	);
+	if (error_OptiX != OPTIX_SUCCESS) throw 0;
+#else
+	reserve(IAS_build_buffer, IAS_build_capacity, blasBufferSizes.outputSizeInBytes);
+	if (IAS_compacted_size == NULL) {
+		error_CUDA = cudaMalloc(&IAS_compacted_size, sizeof(unsigned long long) * 1);
+		if (error_CUDA != cudaSuccess) throw 0;
+	}
 
 	OptixAccelEmitDesc emitDesc;
 	emitDesc.type   = OPTIX_PROPERTY_TYPE_COMPACTED_SIZE;
-	emitDesc.result = (CUdeviceptr)compactedSizeBuffer;
-
-	void *tempBuffer;
-
-	error_CUDA = cudaMalloc(&tempBuffer, blasBufferSizes.tempSizeInBytes);
-	if (error_CUDA != cudaSuccess) throw 0;
-
-	void *outputBuffer;
-
-	error_CUDA = cudaMalloc(&outputBuffer, blasBufferSizes.outputSizeInBytes);
-	if (error_CUDA != cudaSuccess) throw 0;
+	emitDesc.result = (CUdeviceptr)IAS_compacted_size;
 
 	// *********************************************************************************************
 
@@ -767,9 +841,9 @@ void CPyOptiXFLARERenderer_CUDA::SetGeometry(
 		&accel_options,
 		&instances_input,
 		1,  
-		(CUdeviceptr)tempBuffer,
+		(CUdeviceptr)IAS_temp_buffer,
 		blasBufferSizes.tempSizeInBytes,
-		(CUdeviceptr)outputBuffer,
+		(CUdeviceptr)IAS_build_buffer,
 		blasBufferSizes.outputSizeInBytes,
 		&IAS,
 		&emitDesc,
@@ -777,20 +851,12 @@ void CPyOptiXFLARERenderer_CUDA::SetGeometry(
 	);
 	if (error_OptiX != OPTIX_SUCCESS) throw 0;
 
-	error_CUDA = cudaDeviceSynchronize();
-	if (error_CUDA != cudaSuccess) throw 0;
-
 	unsigned long long compactedSize;
 
-	error_CUDA = cudaMemcpy(&compactedSize, compactedSizeBuffer, sizeof(unsigned long long) * 1, cudaMemcpyDeviceToHost);
+	error_CUDA = cudaMemcpy(&compactedSize, IAS_compacted_size, sizeof(unsigned long long) * 1, cudaMemcpyDeviceToHost);
 	if (error_CUDA != cudaSuccess) throw 0;
 
-	if (IASBuffer != NULL) {
-		error_CUDA = cudaFree(IASBuffer);
-		if (error_CUDA != cudaSuccess) throw 0;
-	}
-	error_CUDA = cudaMalloc(&IASBuffer, compactedSize);
-	if (error_CUDA != cudaSuccess) throw 0;
+	reserve(IASBuffer, IAS_capacity, compactedSize);
 
 	error_OptiX = optixAccelCompact(
 		optixContext,
@@ -801,17 +867,9 @@ void CPyOptiXFLARERenderer_CUDA::SetGeometry(
 		&IAS
 	);
 	if (error_OptiX != OPTIX_SUCCESS) throw 0;
+#endif
 
 	error_CUDA = cudaDeviceSynchronize();
-	if (error_CUDA != cudaSuccess) throw 0;
-
-	error_CUDA = cudaFree(compactedSizeBuffer);
-	if (error_CUDA != cudaSuccess) throw 0;
-
-	error_CUDA = cudaFree(tempBuffer);
-	if (error_CUDA != cudaSuccess) throw 0;
-
-	error_CUDA = cudaFree(outputBuffer);
 	if (error_CUDA != cudaSuccess) throw 0;
 }
 

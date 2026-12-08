@@ -32,6 +32,7 @@ class CPyOptiXFLAREVIEWERRenderer_CUDA {
 		void Forward(
 			half2 *conditioning_variable,
 			float *features_P_hit_object,
+			int conditioning_variable_size,
 			float3 *RGB,
 
 			half *A1,

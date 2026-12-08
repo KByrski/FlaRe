@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import json
+import math
 from pathlib import Path
 
 import numpy as np
@@ -64,14 +66,12 @@ def opacity_scale(a: torch.Tensor, k: torch.Tensor) -> torch.Tensor:
 def primitives_to_vertices(
     m: torch.Tensor, s: torch.Tensor, q: torch.Tensor, a: torch.Tensor, k: torch.Tensor
 ) -> torch.Tensor:
-    """Generate the historical eight-point editing proxy."""
+    """Generate the eight-point editing proxy."""
     angles = torch.arange(SIDES, dtype=m.dtype, device=m.device) * (2.0 * torch.pi / SIDES)
     circle = torch.stack((torch.cos(angles), torch.sin(angles), torch.zeros_like(angles)), 1)
     s_clamping = opacity_scale(a, k)
-    # TODO: version the PLY convention and migrate new exports to the full
-    # Delta-s radius used by SetGeometry and the supplementary material. The
-    # historical edit branch used sqrt(Delta-s), which is retained here so its
-    # existing PLY assets remain compatible.
+    # The editing proxy uses the radius sqrt(Delta-s) * exp(s); export and
+    # import share this convention, so edited PLY files round-trip exactly.
     s_transformed = torch.sqrt(s_clamping) * torch.exp(s)
     s_expanded = torch.cat(
         (s_transformed, torch.zeros_like(s_transformed[:, :1])), 1
@@ -81,14 +81,59 @@ def primitives_to_vertices(
     return (matrix.unsqueeze(1) @ x).squeeze(3) + m.unsqueeze(1)
 
 
+APPEARANCE_FRAME_SIZE = 16
+
+
+def identity_appearance_frames(count: int, dtype: torch.dtype, device: torch.device) -> torch.Tensor:
+    """Per-primitive appearance correction that leaves the renderer unchanged: A = I, R = I."""
+    frames = torch.zeros((count, APPEARANCE_FRAME_SIZE), dtype=dtype, device=device)
+    frames[:, 0] = frames[:, 3] = 1.0  # A = [[1, 0], [0, 1]]
+    frames[:, 4] = frames[:, 9] = frames[:, 14] = 1.0  # R = I (row-major, rows at 4:7, 8:11, 12:15, last column padding)
+    return frames
+
+
 def vertices_to_primitives(
     vertices: torch.Tensor,
     a: torch.Tensor,
     k: torch.Tensor,
     fallback_s: torch.Tensor | None = None,
     fallback_q: torch.Tensor | None = None,
-) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-    """Fit edited eight-vertex polygons back to FlaRe m, log-scales and q."""
+    reference_q: torch.Tensor | None = None,
+    return_appearance: bool = False,
+    piecewise: bool = False,
+) -> tuple[torch.Tensor, ...]:
+    """Fit edited eight-vertex polygons back to FlaRe m, log-scales and q.
+
+    Paper (mesh modification): the center is the polygon centroid, the SVD of the
+    centered vertices gives the tangent frame (a plane fit when the edit breaks
+    coplanarity), and the planar scales are the extents of the projected vertices
+    divided by the proxy radius factor. With ``return_appearance`` the fit also
+    returns a per-primitive appearance correction of ``APPEARANCE_FRAME_SIZE``
+    floats, consumed by the renderer through ``SetAppearanceCorrection``:
+
+    * ``[0:4]`` the 2x2 matrix ``A`` (row-major) mapping local coordinates of the
+      refitted orthogonal frame back to the original texture coordinates. Under
+      shear the deformed corners are no longer a scaled circle in the new frame;
+      ``A`` is the least-squares linear map from the deformed corner coordinates
+      to the canonical corner coordinates, so the LUT encoding and the color
+      decoding see the learned appearance at the deformed position.
+    * ``[4:16]`` a 3x3 rotation (row-major, three rows padded to four floats)
+      applied to the view direction before the view encoding: ``R_orig R_new^T``
+      when ``reference_q`` (the quaternions before the edit) is given, identity
+      otherwise. It keeps the learned view-dependent appearance attached to the
+      primitive when the edit rotates it.
+
+    With ``piecewise`` (requires ``return_appearance``) the fit additionally returns
+    a piecewise-affine map for deformations that are not affine inside one primitive
+    (e.g. a cage boundary bending a large primitive): ``[N, 32]`` = for each of the 8
+    wedges (centroid, corner j, corner j + 1) of the deformed polygon the inverse of
+    [p_j p_{j+1}] (row-major), consumed by ``SetPiecewiseCorrection``. The renderer
+    maps every hit to the original coordinates of its wedge and uses the result for
+    the texture and for the footprint, so the primitive follows its deformed corners
+    exactly; A is then not used. The log-scales are enlarged where the deformed
+    corners leave the refitted proxy octagon, so the ray tracer still finds every hit
+    (unchanged for affine edits).
+    """
     if vertices.ndim != 3 or vertices.shape[1:] != (SIDES, 3):
         raise ValueError(f"Expected [N, {SIDES}, 3] vertices, got {tuple(vertices.shape)}")
     mean = vertices.mean(1, keepdim=True)
@@ -120,17 +165,12 @@ def vertices_to_primitives(
     normal = torch.cross(u, v, dim=1)
     rotation = torch.stack((u, v, normal), 2)
 
-    points = centered.unsqueeze(3)
-    u_projection = u.unsqueeze(1).unsqueeze(3).transpose(2, 3) @ points
-    u_extent = torch.max(torch.abs(u_projection), 1, keepdim=True)[0].squeeze(3).squeeze(2)
-    v_projection = v.unsqueeze(1).unsqueeze(3).transpose(2, 3) @ points
-    v_extent = torch.max(torch.abs(v_projection), 1, keepdim=True)[0].squeeze(3).squeeze(2)
+    u_projection = (centered * u.unsqueeze(1)).sum(2)  # [N, SIDES]
+    v_projection = (centered * v.unsqueeze(1)).sum(2)
+    u_extent = u_projection.abs().max(1, keepdim=True)[0]
+    v_extent = v_projection.abs().max(1, keepdim=True)[0]
 
-    # TODO: apply the per-primitive 2x2 texture-coordinate correction matrix A
-    # described in the supplementary material for sheared/non-rigid edits.
-
-    # Keep the inverse of the historical sqrt(Delta-s) export convention until
-    # PLY convention versioning is available; see primitives_to_vertices().
+    # Inverse of the sqrt(Delta-s) radius convention of primitives_to_vertices().
     divisor = torch.sqrt(opacity_scale(a, k))
     extents = torch.cat((u_extent, v_extent), 1)
     invalid = (divisor <= 0).squeeze(1) | (extents <= 0).any(1)
@@ -143,7 +183,129 @@ def vertices_to_primitives(
     if torch.any(invalid):
         log_scales[invalid] = fallback_s[invalid]
         quaternion[invalid] = fallback_q[invalid]
-    return mean[:, 0].contiguous(), log_scales.contiguous(), quaternion.contiguous()
+    m, log_scales, quaternion = mean[:, 0].contiguous(), log_scales.contiguous(), quaternion.contiguous()
+    if not return_appearance:
+        return m, log_scales, quaternion
+
+    # Texture correction A: the renderer evaluates the local coordinates
+    # p = diag(1/s_new) R_new^T (P - m_new); for the deformed corners these are
+    # p_j = (u_j / u_extent, v_j / v_extent) (the sqrt(Delta-s) factor cancels).
+    # Before the edit the same corners had the canonical coordinates
+    # c_j = (cos, sin)(2 pi j / SIDES). A = argmin sum_j |A p_j - c_j|^2.
+    angles = torch.arange(SIDES, dtype=vertices.dtype, device=vertices.device) * (2.0 * torch.pi / SIDES)
+    canonical = torch.stack((torch.cos(angles), torch.sin(angles)), 1)  # [SIDES, 2]
+    local = torch.stack((u_projection / u_extent.clamp_min(tiny), v_projection / v_extent.clamp_min(tiny)), 2)  # [N, SIDES, 2]
+    cross = torch.einsum("jc,njp->ncp", canonical, local)  # sum_j c_j p_j^T
+    gram = torch.einsum("njp,njq->npq", local, local)  # sum_j p_j p_j^T
+    det = gram[:, 0, 0] * gram[:, 1, 1] - gram[:, 0, 1] * gram[:, 1, 0]
+    singular = (det.abs() <= 1e-12) | invalid
+    gram_inverse = torch.empty_like(gram)
+    safe_det = torch.where(singular, torch.ones_like(det), det)
+    gram_inverse[:, 0, 0] = gram[:, 1, 1] / safe_det
+    gram_inverse[:, 0, 1] = -gram[:, 0, 1] / safe_det
+    gram_inverse[:, 1, 0] = -gram[:, 1, 0] / safe_det
+    gram_inverse[:, 1, 1] = gram[:, 0, 0] / safe_det
+    texture = cross @ gram_inverse  # [N, 2, 2]
+    eye2 = torch.eye(2, dtype=vertices.dtype, device=vertices.device)
+    texture = torch.where(singular.view(-1, 1, 1), eye2.expand_as(texture), texture)
+
+    # View-direction restoration: R_orig R_new^T maps the edited primitive's frame
+    # back to the frame the view branch was trained in.
+    if reference_q is not None:
+        restore = quaternion_to_matrix(reference_q.to(vertices.dtype)) @ rotation.transpose(1, 2)
+        restore = torch.where(invalid.view(-1, 1, 1), torch.eye(3, dtype=vertices.dtype, device=vertices.device).expand_as(restore), restore)
+    else:
+        restore = torch.eye(3, dtype=vertices.dtype, device=vertices.device).expand(vertices.shape[0], 3, 3)
+    frames = identity_appearance_frames(vertices.shape[0], vertices.dtype, vertices.device)
+    frames[:, 0:4] = texture.reshape(-1, 4)
+    frames[:, 4:7] = restore[:, 0]
+    frames[:, 8:11] = restore[:, 1]
+    frames[:, 12:15] = restore[:, 2]
+    if not piecewise:
+        return m, log_scales, quaternion, frames.contiguous()
+
+    # Enlarge the proxy octagon where a deformed corner lies outside it: its edge
+    # normals are at (k + 1/2) * 2 pi / SIDES and its apothem is cos(pi / SIDES).
+    edge = (torch.arange(SIDES, dtype=vertices.dtype, device=vertices.device) + 0.5) * (2.0 * torch.pi / SIDES)
+    normals = torch.stack((torch.cos(edge), torch.sin(edge)), 1)
+    octagon_norm = (local @ normals.T).amax(2) / torch.cos(torch.tensor(torch.pi / SIDES, dtype=vertices.dtype))
+    grow = octagon_norm.amax(1).clamp_min(1.0)
+    grow = torch.where(invalid, torch.ones_like(grow), grow)
+    log_scales = (log_scales + torch.log(grow).unsqueeze(1)).contiguous()
+    corners = local / grow.view(-1, 1, 1)
+    corners = torch.where(invalid.view(-1, 1, 1), canonical.expand_as(corners), corners)
+    nxt = torch.roll(corners, -1, dims=1)
+    a, c = corners[..., 0], corners[..., 1]  # P_j = [[a, b], [c, d]], columns p_j, p_{j+1}
+    b, d = nxt[..., 0], nxt[..., 1]
+    det = a * d - b * c
+    safe = torch.where(det.abs() > 1e-12, det, torch.ones_like(det))
+    wedges = torch.stack((d / safe, -b / safe, -c / safe, a / safe), 2)  # rows: alpha, beta
+    wedges = torch.where((det.abs() > 1e-12).unsqueeze(2), wedges, torch.zeros_like(wedges))
+    return m, log_scales, quaternion, frames.contiguous(), wedges.reshape(-1, 4 * SIDES).contiguous()
+
+
+def torn_primitives(vertices: torch.Tensor, q: torch.Tensor, min_wedge_ratio: float = 0.0) -> torch.Tensor:
+    """Primitives whose edited proxy polygon is no longer star-shaped around its centroid.
+
+    The polygon is split into the SIDES wedges (centroid, corner j, corner j + 1); their
+    signed areas are measured about the normal of the refitted frame ``q`` (from
+    vertices_to_primitives, whose tangent axes follow corners 0 and SIDES / 4, so an
+    intact polygon, mirrored or not, has all areas positive). A primitive is torn when
+    its smallest wedge area is <= ``min_wedge_ratio`` times the mean wedge area: the edit
+    folded the polygon over itself or collapsed part of it (e.g. a cage hinge passing
+    through the primitive), which no single planar primitive can represent. Returns a
+    bool mask [N].
+    """
+    centered = vertices - vertices.mean(1, keepdim=True)
+    normal = quaternion_to_matrix(q.to(vertices.dtype))[:, :, 2]
+    area = (torch.cross(centered, torch.roll(centered, -1, dims=1), dim=2) * normal.unsqueeze(1)).sum(2)
+    mean_area = area.mean(1)
+    return ~((mean_area > 0) & (area.amin(1) > min_wedge_ratio * mean_area))
+
+
+def training_min_elevation(scene_path: Path) -> float:
+    """Lowest camera elevation (degrees above the z = 0 plane, seen from the origin) of transforms_train.json."""
+    frames = json.loads((Path(scene_path) / "transforms_train.json").read_text())["frames"]
+    position = torch.tensor([[row[3] for row in f["transform_matrix"][:3]] for f in frames], dtype=torch.float64)
+    return float(torch.rad2deg(torch.asin(position[:, 2] / position.norm(dim=1))).min())
+
+
+def lift_view_restoration(
+    frames: torch.Tensor, centers: torch.Tensor, camera_origin: torch.Tensor, min_elevation_deg: float
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Keep the restored view direction inside the elevation range of the training cameras.
+
+    R (frames[:, 4:15], see vertices_to_primitives) maps the view direction of the edited
+    primitive into its original frame. Where an edit turns a primitive over, the restored
+    direction corresponds to a camera below the lowest training camera (z up), a direction
+    the decoder never saw (NeRF Synthetic: upper hemisphere only), and its output is an
+    extrapolation (e.g. blown-out highlights). For one camera, the direction from
+    ``camera_origin`` to each primitive centre is restored; where its camera elevation is
+    below ``min_elevation_deg``, R is followed by the smallest rotation lifting it to that
+    elevation (same azimuth). Returns (frames, lifted mask [N]).
+    """
+    restore = torch.stack((frames[:, 4:7], frames[:, 8:11], frames[:, 12:15]), 1)
+    view = torch.nn.functional.normalize(centers - camera_origin.to(centers).view(1, 3), dim=1)
+    restored = (restore @ view.unsqueeze(2)).squeeze(2)
+    sin_e, cos_e = math.sin(math.radians(min_elevation_deg)), math.cos(math.radians(min_elevation_deg))
+    lifted = -restored[:, 2] < sin_e  # view direction points down from a camera above the object
+    if not bool(lifted.any()):
+        return frames, lifted
+    source = restored[lifted]
+    horizontal = torch.nn.functional.normalize(source[:, :2], dim=1)
+    target = torch.cat((horizontal * cos_e, torch.full_like(source[:, :1], -sin_e)), 1)
+    axis = torch.cross(source, target, dim=1)
+    sin_a, cos_a = axis.norm(dim=1).view(-1, 1, 1), (source * target).sum(1).view(-1, 1, 1)
+    k = axis / axis.norm(dim=1, keepdim=True).clamp_min(1e-12)
+    cross = torch.zeros((k.shape[0], 3, 3), dtype=k.dtype, device=k.device)
+    cross[:, 0, 1], cross[:, 0, 2], cross[:, 1, 2] = -k[:, 2], k[:, 1], -k[:, 0]
+    cross = cross - cross.transpose(1, 2)
+    lift = torch.eye(3, dtype=k.dtype, device=k.device) + sin_a * cross + (1.0 - cos_a) * (cross @ cross)  # Rodrigues
+    restore = restore.clone()
+    restore[lifted] = lift @ restore[lifted]
+    frames = frames.clone()
+    frames[:, 4:7], frames[:, 8:11], frames[:, 12:15] = restore[:, 0], restore[:, 1], restore[:, 2]
+    return frames.contiguous(), lifted
 
 
 def deform_vertices(
@@ -154,9 +316,32 @@ def deform_vertices(
     rotation_z_degrees: float = 0.0,
     phase_shift_degrees: float = 0.0,
 ) -> torch.Tensor:
-    """Rotate around world Z, then apply an optional point-wise deformation."""
+    """Rotate around world Z, then apply an optional point-wise deformation.
+
+    sin / sin2: sine displacement along Z (amplitude, frequency, phase).
+    twist: rotation about Z whose angle grows with Z (amplitude = degrees per unit of Z, frequency unused).
+    stretch: anisotropic scaling of X by (1 + amplitude) around the origin (a pure shear for primitives
+             whose tangent axes are oblique to X; the case the texture correction A is made for).
+    bend: X-dependent rotation about Y (amplitude = degrees per unit of X).
+    """
     if deformation is None:
         return vertices
+    if deformation in ("twist", "stretch", "bend"):
+        angle = torch.as_tensor(rotation_z_degrees * (torch.pi / 180.0), dtype=vertices.dtype, device=vertices.device)
+        cosine, sine = torch.cos(angle), torch.sin(angle)
+        x = cosine * vertices[:, :, 0] - sine * vertices[:, :, 1]
+        y = sine * vertices[:, :, 0] + cosine * vertices[:, :, 1]
+        z = vertices[:, :, 2]
+        phase = torch.as_tensor(phase_shift_degrees * (torch.pi / 180.0), dtype=vertices.dtype, device=vertices.device)
+        if deformation == "stretch":
+            x = x * (1.0 + amplitude * (0.5 + 0.5 * torch.cos(phase)))
+        elif deformation == "twist":
+            theta = torch.as_tensor(amplitude * (torch.pi / 180.0), dtype=vertices.dtype, device=vertices.device) * z * (0.5 + 0.5 * torch.cos(phase))
+            x, y = torch.cos(theta) * x - torch.sin(theta) * y, torch.sin(theta) * x + torch.cos(theta) * y
+        else:  # bend
+            theta = torch.as_tensor(amplitude * (torch.pi / 180.0), dtype=vertices.dtype, device=vertices.device) * x * (0.5 + 0.5 * torch.cos(phase))
+            x, z = torch.cos(theta) * x + torch.sin(theta) * z, -torch.sin(theta) * x + torch.cos(theta) * z
+        return torch.stack((x, y, z), 2)
     if deformation in ("sin", "sin2"):
         angle = torch.as_tensor(
             rotation_z_degrees * (torch.pi / 180.0),

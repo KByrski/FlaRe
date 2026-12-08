@@ -21,6 +21,73 @@ PYBIND11_MODULE(PYOPTIXFLARERENDERER, m) {
 			py::arg("max_batch_size")
 		)
 		.def("SetGeometry", &CPyOptiXFLARERenderer::SetGeometry, "Sets the means, scales and the quaternions of the Gaussians")
+		.def("SetProfilingEnabled", &CPyOptiXFLARERenderer::SetProfilingEnabled, "Enables detailed renderer timing")
+		.def(
+			"SetLearnedOpacityEnabled",
+			&CPyOptiXFLARERenderer::SetLearnedOpacityEnabled,
+			"Enables the decoder opacity multiplier; when disabled, explicit Gaussian opacity is used alone"
+		)
+		.def(
+			"SetLearnedOpacityParameters",
+			&CPyOptiXFLARERenderer::SetLearnedOpacityParameters,
+			"Sets learned-opacity curriculum weight and identity regularization strength"
+		)
+		.def(
+			"SetLearnedColorWeight",
+			&CPyOptiXFLARERenderer::SetLearnedColorWeight,
+			"Blends the RGB decoder multiplier from neutral one (0) to fully learned (1)"
+		)
+		.def(
+			"SetBoundedResidualColorEnabled",
+			&CPyOptiXFLARERenderer::SetBoundedResidualColorEnabled,
+			"Uses an exp(log(2) * tanh(x)) RGB multiplier bounded to (0.5, 2.0)"
+		)
+		.def(
+			"SetUVGeometryGradientsEnabled",
+			&CPyOptiXFLARERenderer::SetUVGeometryGradientsEnabled,
+			"False keeps the LUT gradient with respect to (u, v) out of the m, s, q gradients"
+		)
+		.def(
+			"SetReuseForwardHits",
+			&CPyOptiXFLARERenderer::SetReuseForwardHits,
+			"Backward replays the hits stored by Forward_training instead of tracing again"
+		)
+		.def(
+			"SetDecoderGradientsEnabled",
+			&CPyOptiXFLARERenderer::SetDecoderGradientsEnabled,
+			"False (frozen decoder): Backward leaves the decoder weight and LUT feature gradients untouched"
+		)
+		.def(
+			"SetAppearanceCorrection",
+			&CPyOptiXFLARERenderer::SetAppearanceCorrection,
+			"Editing: per-primitive [N, 16] texture-coordinate matrix A and view-direction rotation used by Forward_inference"
+		)
+		.def(
+			"SetPiecewiseCorrection",
+			&CPyOptiXFLARERenderer::SetPiecewiseCorrection,
+			"Editing: per-primitive [N, 32] piecewise-affine map (8 wedge inverses) used by Forward_inference for texture and footprint"
+		)
+		.def(
+			"ClearPiecewiseCorrection",
+			&CPyOptiXFLARERenderer::ClearPiecewiseCorrection,
+			"Removes the piecewise-affine edit map"
+		)
+		.def(
+			"ClearAppearanceCorrection",
+			&CPyOptiXFLARERenderer::ClearAppearanceCorrection,
+			"Removes the per-primitive appearance correction (identity)"
+		)
+		.def("GetProfilingStats", &CPyOptiXFLARERenderer::GetProfilingStats, "Returns detailed forward/backward timing")
+		.def(
+			"SetErrorAccumulationBuffers",
+			&CPyOptiXFLARERenderer::SetErrorAccumulationBuffers,
+			"Accumulates weighted per-pixel error during the next backward call"
+		)
+		.def(
+			"SetProjectedGradientBuffers",
+			&CPyOptiXFLARERenderer::SetProjectedGradientBuffers,
+			"Accumulates camera-separated projected center gradients during the next backward call"
+		)
 		.def("Render", &CPyOptiXFLARERenderer::Render, "Computes the t parameters and the indices of the Gaussians intersected by the rays")
 		.def("GetMedianDepth_base",
 			&CPyOptiXFLARERenderer::GetMedianDepth_base,

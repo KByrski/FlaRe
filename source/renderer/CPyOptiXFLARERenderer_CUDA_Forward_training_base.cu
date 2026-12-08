@@ -8,9 +8,7 @@
 
 // *** *** *** *** ***
 
-// !!! !!! !!!
 __device__ int counter;
-// !!! !!! !!!
 
 // *** *** *** *** ***
 
@@ -68,13 +66,13 @@ static __global__ void __launch_bounds__(threads_per_block, 1) Forward_training_
 
 		// *****************************************************************************************
 
-		float T = T_ptr[pixel_ind]; // !!! !!! !!!
-		float3 RGB_aggregated = bitmap_ptr[pixel_ind]; // !!! !!! !!!
+		float T = T_ptr[pixel_ind];
+		float3 RGB_aggregated = bitmap_ptr[pixel_ind];
 
 		// *****************************************************************************************
 
 		// Depth regularization
-		float4 depth_reg_accums = depth_reg_accums_ptr[pixel_ind]; // !!! !!! !!!
+		float4 depth_reg_accums = depth_reg_accums_ptr[pixel_ind];
 
 		// *****************************************************************************************
 
@@ -86,8 +84,8 @@ static __global__ void __launch_bounds__(threads_per_block, 1) Forward_training_
 
 		// *****************************************************************************************
 
-		int ind; // !!! !!! !!!
-		float t_hit; // !!! !!! !!!
+		int ind;
+		float t_hit;
 
 		// *****************************************************************************************
 
@@ -169,24 +167,18 @@ static __global__ void __launch_bounds__(threads_per_block, 1) Forward_training_
 			float r_squared = __fmaf_rn(uv.x, uv.x, uv.y * uv.y);
 
 			// to maintain consistency of T computation between Forward and Backward method
-			// !!! !!! !!!
 			float r_squared_pow_kappa_minus_one = __powf(r_squared, kappa - 1.0f);
-			// !!! !!! !!!
 			if (isnan(r_squared_pow_kappa_minus_one))
 				r_squared_pow_kappa_minus_one = 0.0f;
-			// !!! !!! !!!
 
 			float r_squared_pow_kappa = r_squared * r_squared_pow_kappa_minus_one;
-			// !!! !!! !!!
 
-			float opacity = T * (opacity1 * __expf(-0.5f * kappa_inv * r_squared_pow_kappa)); // !!! !!! !!!
+			float opacity = T * (opacity1 * __expf(-0.5f * kappa_inv * r_squared_pow_kappa));
 
 			if ((ind != -1) && (T >= T_threshold)) {
-				// !!! !!! !!!
 				RGB_aggregated.x = __fmaf_rn(RGBA_param.x, opacity, RGB_aggregated.x);
 				RGB_aggregated.y = __fmaf_rn(RGBA_param.y, opacity, RGB_aggregated.y);
 				RGB_aggregated.z = __fmaf_rn(RGBA_param.z, opacity, RGB_aggregated.z);
-				// !!! !!! !!!
 
 				T = T - opacity;
 
@@ -235,18 +227,16 @@ static __global__ void __launch_bounds__(threads_per_block, 1) Forward_training_
 				RGB_aggregated.y,
 				RGB_aggregated.z
 			);
-			t_min_ptr[pixel_ind] = (ind != -1) ? nextafter(t_hit, INFINITY) : INFINITY; // !!! !!! !!!
-			T_ptr[pixel_ind] = T; // !!! !!! !!!
+			t_min_ptr[pixel_ind] = (ind != -1) ? nextafter(t_hit, INFINITY) : INFINITY;
+			T_ptr[pixel_ind] = T;
 
 			// Depth regularization
-			depth_reg_accums_ptr[pixel_ind] = depth_reg_accums; // !!! !!! !!!
+			depth_reg_accums_ptr[pixel_ind] = depth_reg_accums;
 
 			// Normal regularization
-			normal_reg_accums_ptr[pixel_ind] = normal_reg_accums; // !!! !!! !!!
+			normal_reg_accums_ptr[pixel_ind] = normal_reg_accums;
 
-			// !!! !!! !!!
 			is_active_ptr[tid] = is_active;
-			// !!! !!! !!!
 		}
 
 		// *****************************************************************************************
@@ -316,12 +306,10 @@ void CPyOptiXFLARERenderer_CUDA::Forward_training_base(
 
 	// *********************************************************************************************
 
-	// !!! !!! !!!
 	int pass_num = 0;
-	// !!! !!! !!!
 
 	while (number_of_rays > 0) {
-		launchParams.ray_indices = ray_indices[pass_num & 1]; // !!! !!! !!!
+		launchParams.ray_indices = ray_indices[pass_num & 1];
 
 		error_CUDA = cudaMemcpyAsync(launchParamsBuffer, &launchParams, sizeof(SLaunchParams) * 1, cudaMemcpyHostToDevice, stream);
 		if (error_CUDA != cudaSuccess) throw 0;
@@ -348,7 +336,7 @@ void CPyOptiXFLARERenderer_CUDA::Forward_training_base(
 
 		Forward_training_base_CUDA_kernel<<<min((number_of_rays + (threads_per_block - 1)) / threads_per_block, SM_count), threads_per_block, 0, stream>>>(
 			O, v,
-			ray_indices[pass_num & 1], // !!! !!! !!!
+			ray_indices[pass_num & 1],
 			t_hit, indices_hit, t_min, T, is_active, bitmap,
 
 			number_of_rays,
@@ -377,7 +365,7 @@ void CPyOptiXFLARERenderer_CUDA::Forward_training_base(
 				thrust::cuda::par.on(stream),
 				thrust::device_pointer_cast(is_active),
 				thrust::device_pointer_cast(is_active) + number_of_rays,
-				thrust::device_pointer_cast(indices_hit) // !!! !!! !!!
+				thrust::device_pointer_cast(indices_hit)
 			);
 
 			thrust::scatter_if(
@@ -389,13 +377,11 @@ void CPyOptiXFLARERenderer_CUDA::Forward_training_base(
 				thrust::device_pointer_cast(ray_indices[(pass_num + 1) & 1])
 			);
 
-			// !!! !!! !!!
 			number_of_rays = thrust::reduce(
 				thrust::cuda::par.on(stream),
 				thrust::device_pointer_cast(is_active),
 				thrust::device_pointer_cast(is_active) + number_of_rays
 			);
-			// !!! !!! !!!
 		} catch (...) {
 			throw 0;
 		}
